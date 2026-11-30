@@ -2794,6 +2794,7 @@ dependencies = [
     { name = "okmich-quant-core" },
     { name = "okmich-quant-utils" },
     { name = "pandas" },
+    { name = "ta-lib" },
 ]
 
 [package.metadata]
@@ -2802,6 +2803,7 @@ requires-dist = [
     { name = "okmich-quant-core", editable = "core" },
     { name = "okmich-quant-utils", editable = "utils" },
     { name = "pandas", specifier = "==2.3.0" },
+    { name = "ta-lib", specifier = ">=0.6.0" },
 ]
 
 [[package]]
