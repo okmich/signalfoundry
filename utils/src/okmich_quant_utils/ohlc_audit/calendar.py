@@ -11,6 +11,10 @@ Slot states:
 - CLOSED: outside the schedule, so a bar there is out of session.
 - HOLIDAY / EARLY_CLOSE: absence expected, a bar tolerated, because brokers reopen tens of minutes early in some years.
 Holiday windows relabel OPEN and THIN slots only, so CLOSED stays strict.
+
+A holiday window is the audit's span: wide enough to cover every observed absence. A rule may also carry closures: the
+part of its window the venue is closed on every observed date, bar the exceptions the profile documents. Closures are
+what a consumer takes out of its trading schedule (``closure_windows``); the audit never reads them.
 """
 from __future__ import annotations
 
@@ -58,15 +62,34 @@ class Anchor:
 
 
 @dc.dataclass(frozen=True)
+class Closure:
+    """A span the venue is closed on each of a rule's dates (``dates`` narrows them; None keeps them all)."""
+
+    start: Anchor
+    end: Anchor
+    dates: DateSource | None = None
+
+
+@dc.dataclass(frozen=True)
 class HolidayRule:
     name: str
     dates: DateSource
     start: Anchor
     end: Anchor
     state: SlotState = SlotState.HOLIDAY
+    closures: Sequence[Closure] = ()
 
     def windows(self, first_year: int, last_year: int) -> list[tuple[pd.Timestamp, pd.Timestamp, dt.date]]:
         return [(self.start.resolve(d), self.end.resolve(d), d) for d in sorted(set(self.dates(first_year, last_year)))]
+
+    def closure_windows(self, first_year: int, last_year: int) -> list[tuple[pd.Timestamp, pd.Timestamp, dt.date]]:
+        """UTC [start, end) of every closure on the rule's dates in the years given."""
+        own = set(self.dates(first_year, last_year))
+        out = []
+        for c in self.closures:
+            days = own if c.dates is None else own & set(c.dates(first_year, last_year))
+            out += [(c.start.resolve(d), c.end.resolve(d), d) for d in days]
+        return sorted(out)
 
 
 @dc.dataclass(frozen=True)
@@ -144,6 +167,22 @@ def expected_grid(template: SessionTemplate, start: pd.Timestamp, end: pd.Timest
     return pd.Series(pd.Categorical.from_codes(state, categories=cats), index=slots, name="slot_state")
 
 
+CLOSURE_COLUMNS = ("start", "end", "rule", "date")
+
+
+def closure_windows(template: SessionTemplate, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    """The template's closures overlapping [start, end): columns ``start`` and ``end`` (UTC, [start, end)), ``rule`` and
+    ``date`` (the holiday). The frame a trading schedule subtracts, e.g. ``okmich_quant_ml.volatility``'s closures."""
+    start, end = pd.Timestamp(start).tz_convert("UTC"), pd.Timestamp(end).tz_convert("UTC")
+    rows = [(a, b, rule.name, d) for rule in template.holiday_rules
+            for a, b, d in rule.closure_windows(start.year - 1, end.year + 1) if b > start and a < end]
+    out = pd.DataFrame(rows, columns=list(CLOSURE_COLUMNS))
+    if len(out):
+        out["start"] = pd.DatetimeIndex(out["start"]).as_unit("ns")
+        out["end"] = pd.DatetimeIndex(out["end"]).as_unit("ns")
+    return out.sort_values(["start", "rule"]).reset_index(drop=True)
+
+
 # ---- date sources -------------------------------------------------------------------------------------------------
 
 def financial(calendar: str, include: Sequence[str] | None = None, exclude: Sequence[str] = ()) -> DateSource:
@@ -199,6 +238,13 @@ def explicit(*days: str) -> DateSource:
 def union(*sources: DateSource) -> DateSource:
     def dates(y0: int, y1: int) -> list[dt.date]:
         return sorted({d for s in sources for d in s(y0, y1)})
+    return dates
+
+
+def on_weekdays(source: DateSource, *weekdays: int) -> DateSource:
+    """The dates of ``source`` falling on the given weekdays (Monday = 0)."""
+    def dates(y0: int, y1: int) -> list[dt.date]:
+        return [d for d in source(y0, y1) if d.weekday() in weekdays]
     return dates
 
 

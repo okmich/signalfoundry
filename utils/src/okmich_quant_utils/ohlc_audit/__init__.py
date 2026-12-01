@@ -17,7 +17,7 @@ Run inputs, never stored in a profile:
 Nothing is ever written into the market-data tree.
 """
 from .audit import BrokerAuditReport, SymbolReport, audit_broker, audit_symbol
-from .calendar import Anchor, DailySession, HolidayRule, SessionTemplate, expected_grid
+from .calendar import Anchor, Closure, DailySession, HolidayRule, SessionTemplate, closure_windows, expected_grid
 from .clock import ClockEra, ClockOverride, DstSwitch, EraShiftClock, ZoneClock
 from .enums import (Action, AssetClass, AttemptResult, FindingKind, HolidayEffect, HoleStatus, OverrideStatus, QualityFlag, RemediationStatus,
                     Severity, SlotState, TargetKind, Timeframe, Verdict, WindowAction, WindowKind)
@@ -40,7 +40,7 @@ __all__ = [
     "get_profile", "PROFILES", "BrokerProfile", "SymbolSpec", "FetchSource", "ReferenceSpec",
     "resolve_market_data_dir", "MARKET_DATA_DIR_VAR", "MarketDataDirNotConfiguredError", "NotABarSeries", "BAR_COLUMNS",
     "EraShiftClock", "ZoneClock", "ClockEra", "ClockOverride", "DstSwitch",
-    "SessionTemplate", "DailySession", "HolidayRule", "Anchor", "expected_grid",
+    "SessionTemplate", "DailySession", "HolidayRule", "Closure", "Anchor", "expected_grid", "closure_windows",
     "load_registry", "BadWindow",
     "remediate_broker", "RemediationRun", "SymbolRemediation", "snapshot_broker", "history_diff", "SnapshotCoverageError",
     "MT5FetchAdapter", "FetchAdapter", "FetchError", "FetchUnavailableError", "TransientFetchError", "RefetchConfig", "RefetchRun",

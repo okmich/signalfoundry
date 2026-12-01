@@ -146,6 +146,13 @@ untouched. Non-bar datasets (funding rate, open interest) raise `NotABarSeries`.
 - `CLOSED`: a bar is out of session.
 - `HOLIDAY` / `EARLY_CLOSE`: absence expected, bar tolerated.
 
+**Closures** (`closure_windows(template, start, end)`, `profile.closures(symbol, start, end)`): the part of each
+holiday window the venue is closed on every observed date. A holiday window is wide, so the audit tolerates bars
+across years; a closure is narrow, so a trading schedule can subtract it without dropping hours that trade. The result
+is a frame of UTC [start, end) windows with the rule and the holiday date, the format `okmich_quant_ml.volatility`
+takes as `closures`. FXPIG's are checked against the store by `tests/ohlc_audit/test_fxpig_closures.py`: a bar inside
+a closure fails the test unless its date is a listed exception.
+
 **Detectors** (SPEC §4):
 - D1 stamps, clock overlaps, DST folds.
 - D2 OHLC integrity.
