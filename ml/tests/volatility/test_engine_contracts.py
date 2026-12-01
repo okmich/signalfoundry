@@ -298,6 +298,34 @@ def test_walk_forward_names_a_symbol_it_never_forecast(synthetic_panels):
     assert set(wf.forecasts.frame["symbol"]) == {"EURUSD"} and "under 4 weeks" in str(wf.forecasts.failed["BTCUSDT"])
 
 
+def test_walk_forward_continues_past_a_missing_or_empty_panel(synthetic_panels):
+    panels = {"EURUSD": synthetic_panels["EURUSD"], "BTCUSDT": synthetic_panels["BTCUSDT"].iloc[:0]}
+    wf = VolEngine(VolConfig(symbols=("EURUSD", "BTCUSDT", "GBPUSD"))).walk_forward(panels, START,
+                                                                                    START + pd.Timedelta(days=40))
+    assert set(wf.forecasts.frame["symbol"]) == {"EURUSD"}
+    assert "empty" in str(wf.forecasts.failed["BTCUSDT"]) and "no panel" in str(wf.forecasts.failed["GBPUSD"])
+    with pytest.raises(PanelError, match="no usable panel"):
+        VolEngine(VolConfig(symbols=("BTCUSDT", "GBPUSD"))).walk_forward(panels, START)
+
+
+@pytest.mark.parametrize("order", ["earlier first", "due first"])
+def test_save_writes_the_previous_state_a_fit_made(synthetic_panels, tmp_path, order):
+    """A first start fits the anchor before the due one too; one save then writes both, so after a restart the bar that
+    closes at the anchor is still forecast. A re-save writes only the held state."""
+    config, start = VolConfig(symbols=("EURUSD",)), START.tz_convert("UTC")
+    engine = VolEngine(config)
+    for a in ((start, ANCHOR) if order == "earlier first" else (ANCHOR, start)):
+        engine = engine.fit(synthetic_panels, as_of=a)
+    engine.save(tmp_path)
+    assert [p.name for p in saved_states(tmp_path)] == ["20250303T0500Z", "20250331T0400Z"]
+    loaded = VolEngine.load(config, tmp_path)
+    assert loaded.previous.anchor == start
+    assert not loaded.forecast(synthetic_panels, at=ANCHOR + pd.Timedelta(minutes=30)).failed
+    engine.save(tmp_path)
+    assert [p.name for p in saved_states(tmp_path)] == ["20250303T0500Z", "20250331T0400Z.1"]
+    assert [p.name for p in saved_states(tmp_path / "none")] == []
+
+
 def test_fit_keeps_the_two_latest_anchors(synthetic_panels):
     """A fit after the held state demotes it; one at a held anchor replaces it; one between the two held anchors
     replaces the previous state; one before both raises."""

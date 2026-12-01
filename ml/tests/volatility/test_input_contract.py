@@ -88,6 +88,21 @@ def test_known_bad_windows_go_in_drops(five):
     pd.testing.assert_frame_equal(hourly_panel(bad, INST, drops), hourly_panel(five, INST))
 
 
+def test_a_clock_break_inside_drops_is_removed_before_the_order_check(five):
+    """Two clocks interleaved after a break convert to duplicated, unsorted stamps: refused, unless the window is in
+    drops, where both copies go."""
+    a, b = pd.Timestamp("2025-01-14 10:00", tz="UTC"), pd.Timestamp("2025-01-14 18:30", tz="UTC")
+    window = five[(five.index >= a) & (five.index < b)]
+    broken = pd.concat([five, window.assign(close=window["close"] * 1.01)])           # the second clock's copies
+    with pytest.raises(ClockError, match="sorted and unique"):
+        hourly_panel(broken, INST)
+    drops = pd.DataFrame({"start": [a], "end": [b]})
+    pd.testing.assert_frame_equal(hourly_panel(broken, INST, drops), hourly_panel(five, INST, drops))
+    outside = pd.DataFrame({"start": [a], "end": [a + pd.Timedelta(hours=1)]})
+    with pytest.raises(ClockError, match="sorted and unique"):
+        hourly_panel(broken, INST, outside)
+
+
 def test_decision_times_are_read_by_their_timezone(synthetic_panels):
     config = VolConfig(symbols=("EURUSD",))
     engine = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR)

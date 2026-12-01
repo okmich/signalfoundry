@@ -210,8 +210,8 @@ def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame
 
     ``bars``: OHLC (``spread`` and ``volume`` optional) of 5 minutes or finer, indexed by the bar open and read by the
     index's timezone (naive: UTC). ``drops``: optional [start, end) windows (columns ``start``, ``end``, read the same
-    way) of corrupt or spliced data, removed before the hours are formed, so an hour left with fewer than 10 bars is
-    dropped like a thin hour. Bars with a non-finite or non-positive close are invalid values and are removed; prices
+    way) of corrupt or spliced data, removed first (also stamps that a clock break left duplicated or out of order
+    inside them) and before the hours are formed, so an hour left with fewer than 10 bars is dropped like a thin hour. Bars with a non-finite or non-positive close are invalid values and are removed; prices
     are never edited. Raises ``PanelError`` when no hour is kept and ``ClockError`` when the stamps are not sorted and
     unique or their timezone is wrong (module docstring).
     """
@@ -222,10 +222,10 @@ def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame
         raise ClockError(f"{instrument.name}: bars need a DatetimeIndex of bar opens")
     cols = list(PRICE_COLUMNS) + ([SPREAD] if SPREAD in bars.columns else [])
     aware = bars.index.tz is not None
-    frame = bars.loc[:, cols].set_axis(to_utc(bars.index))
+    frame = apply_drops(bars.loc[:, cols].set_axis(to_utc(bars.index)), drops)
     if not frame.index.is_monotonic_increasing or frame.index.has_duplicates:
-        raise ClockError(f"{instrument.name}: the bar stamps must be sorted and unique")
-    five = five_minute_bars(apply_drops(frame, drops), instrument.name)
+        raise ClockError(f"{instrument.name}: the bar stamps must be sorted and unique outside drops")
+    five = five_minute_bars(frame, instrument.name)
     close = five["close"].to_numpy(dtype=np.float64)
     five = five[np.isfinite(close) & (close > 0)]
     if five.empty:

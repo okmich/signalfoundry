@@ -247,6 +247,15 @@ class VolEngine:
         self.config = config
         self.state = state
         self.previous = previous
+        self._unsaved: tuple[VolState, ...] = ()        # held states fit() made that save() has not written yet
+
+    def _holding(self, state: VolState, previous: VolState | None, new: VolState) -> "VolEngine":
+        """An engine holding ``state`` and ``previous``; ``new`` (just fitted) and every held state not saved yet are
+        written by its next ``save``."""
+        engine = VolEngine(self.config, state, previous)
+        engine._unsaved = tuple(st for st in (previous, state)
+                                if st is not None and (st is new or any(st is u for u in self._unsaved)))
+        return engine
 
     # -- refit ----------------------------------------------------------------------------------------------------
     def _fit_at(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, refit_index: int) -> VolState:
@@ -291,16 +300,20 @@ class VolEngine:
         as_of = self._utc(as_of)
         held, prev = self.state, self.previous
         if held is None:
-            return VolEngine(self.config, self._fit_some(panels, as_of, 0))
+            new = self._fit_some(panels, as_of, 0)
+            return self._holding(new, None, new)
         if as_of > held.anchor:
-            return VolEngine(self.config, self._fit_some(panels, as_of, held.refit_index + 1), held)
+            new = self._fit_some(panels, as_of, held.refit_index + 1)
+            return self._holding(new, held, new)
         if as_of == held.anchor:
-            return VolEngine(self.config, self._fit_some(panels, as_of, held.refit_index), prev)
+            new = self._fit_some(panels, as_of, held.refit_index)
+            return self._holding(new, prev, new)
         if prev is not None and as_of < prev.anchor:
             raise ValueError(f"as_of {as_of} is before both held states ({prev.anchor}, {held.anchor}); start an engine "
                              f"from the states of that time instead")
         index = prev.refit_index if prev is not None and as_of == prev.anchor else held.refit_index - 1
-        return VolEngine(self.config, held, self._fit_some(panels, as_of, index))
+        new = self._fit_some(panels, as_of, index)
+        return self._holding(held, new, new)
 
     def due_anchor(self, now: pd.Timestamp | None = None) -> pd.Timestamp | None:
         """The grid anchor a refit is owed for at ``now`` (default: the system clock), or None when the held state is
@@ -393,22 +406,29 @@ class VolEngine:
                      closures: Mapping[str, pd.DataFrame] | None = None) -> WalkForward:
         """Refit on the grid and forecast only out of sample: every origin in [start, end] uses the state of the latest
         anchor at or before it. ``next_bars`` defaults to the config's; ``NextBars.PANEL`` is the study's convention
-        (``closures`` apply to ``NextBars.SCHEDULE`` only)."""
+        (``closures`` apply to ``NextBars.SCHEDULE`` only). A symbol without a panel, with an empty one or with no
+        forecast in the run is named in ``forecasts.failed``; ``PanelError`` when no symbol has a forecast."""
         mode = self.config.next_bars if next_bars is None else next_bars
         start = self._utc(start)
         end = None if end is None else self._utc(end)
-        missing = [s for s in self.config.symbols if s not in panels]
-        if missing:
-            raise PanelError(f"no panel for {missing}")
+        failed: dict[str, VolError] = {}
+        for s in self.config.symbols:
+            if s not in panels:
+                failed[s] = PanelError(f"no panel for {s}")
+            elif len(panels[s]) == 0:
+                failed[s] = PanelError(f"{s}: the panel is empty")
+        usable = [s for s in self.config.symbols if s not in failed]
+        if not usable:
+            raise PanelError(f"no usable panel: {'; '.join(str(e) for e in failed.values())}")
         closures = closures or {}
-        last = max(panels[s].index[-1] for s in self.config.symbols)
+        last = max(panels[s].index[-1] for s in usable)
         end = last if end is None else min(end, last)
         marks = anchors(start, end, self.config.refit_days, self.config.anchor_origin)
         windows = list(zip(marks[:-1], marks[1:]))
         states = tuple(self._fit_at(panels, a, k) for k, (a, _) in enumerate(windows))
         seed_state = None                                    # the anchor before the first window, fitted on demand
-        frames, failed = [], {}
-        for s in self.config.symbols:
+        frames = []
+        for s in usable:
             panel, inst = panels[s], self.config.instruments[s]
             idx = panel.index
             grid = None
@@ -449,9 +469,15 @@ class VolEngine:
 
     # -- persistence ----------------------------------------------------------------------------------------------
     def save(self, directory: Path) -> Path:
+        """Write the held state, and the previous one when ``fit`` made it and it was never saved (a first start that
+        fits the anchor before the due one, a backfill), so a reload holds both. Returns the held state's folder."""
         if self.state is None:
             raise VolError("nothing to save: no state")
-        return self.state.save(directory)
+        if self.previous is not None and any(self.previous is u for u in self._unsaved):
+            self.previous.save(directory)
+        path = self.state.save(directory)
+        self._unsaved = ()
+        return path
 
     @classmethod
     def load(cls, config: VolConfig, directory: Path) -> "VolEngine":

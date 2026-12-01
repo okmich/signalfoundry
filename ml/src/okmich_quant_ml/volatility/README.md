@@ -28,9 +28,11 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
 - **Clock guard:** a wrong timezone fails loudly instead of shifting every hour. `ClockError` when a non-crypto bar
   falls in the weekend close (Friday 17:00 to Sunday 17:00 New York), or when index or metal bars fill the roll hour
   (17:00-18:00 New York, the CME daily break) on most days; the message says how many hours off the stamps run. Known
-  bad windows go in `drops`.
+  bad windows go in `drops`, which are removed first: a broker clock break whose two clocks interleave (FXPIG
+  2026-11-20) converts to duplicated, unsorted stamps and passes only with its window in `drops`.
 - **Calendars** come from the caller: venue closures (`closures`, for FXPIG from `ohlc_audit`'s profile) and the
-  release calendar.
+  release calendar. Closures are what is known in advance; an unscheduled outage is not one (the profile leaves it
+  out unless asked), so walk-forward sees it as missing bars, as live does.
 
 ## Build stage
 
@@ -69,13 +71,13 @@ panels = hourly_panels(bars, instruments)                    # stamps with their
 engine = VolEngine.load(config, state_dir)                   # the latest snapshot and the one before it
 if (anchor := engine.due_anchor()) is not None:              # default now: the system clock
     engine = engine.fit(panels, as_of=anchor)                # keeps the held state as the previous one
-    engine.save(state_dir)
+    engine.save(state_dir)                                   # also a previous state this engine fitted
 forecast = engine.forecast(panels, closures=closures, emitted=last)   # at: now; last: the previous call's result
 ```
 
 `closures` maps a symbol to its venue's closure windows (columns `start`, `end`, timezone-aware): holidays and early
 closes, which the caller knows in advance. A first live start fits the anchor before the due one as well, because the
-bar that closes at an anchor is forecast by the earlier state.
+bar that closes at an anchor is forecast by the earlier state; one `save` then writes both.
 
 ## Conventions
 
@@ -90,7 +92,7 @@ bar that closes at an anchor is forecast by the earlier state.
   `state.skipped` (no panel, under 4 weeks of training bars, flat prices); `fit` raises `PanelError` only when no
   symbol can be fitted. `forecast` returns the symbols it could forecast and maps each other one to its error in
   `failed` (`StaleDataError`, `PanelError`, ...); it raises the first symbol's error only when every symbol failed.
-  `walk_forward` names a symbol it never forecast in `forecasts.failed`.
+  `walk_forward` names a symbol without a panel, with an empty one or never forecast in `forecasts.failed`.
 - **Units.** `variance` is the sum of squared hourly log returns expected over the horizon (not annualised).
 - **Refits.** Every 28 days at Monday 00:00 New York on the grid `anchor_origin` + 28k days (default 2025-03-03, the
   study's), on the 12 months before the anchor.
