@@ -6,7 +6,7 @@ fetch by exact OHLC equality:
   bars on **both** sides. Every offset a margin bar votes for is checked.
   - k = 0 wins whenever it qualifies: there is then no evidence that the clock moved.
   - Otherwise exactly one qualifying offset is accepted, and the fetched bars are restamped by -k. This absorbs a
-    broker clock change between the export and the refetch, which the SF fetcher's timestamp-only merge could not do.
+    broker clock change between the export and the refetch, which the SF fetcher refuses rather than absorbs.
   - Several qualifying offsets are ambiguous (e.g. flat, repeated bars): the margins can't tell the clock, so reject.
 - Otherwise the attempt is rejected: no offset reproduces both margins, or the margins disagree on price.
 """

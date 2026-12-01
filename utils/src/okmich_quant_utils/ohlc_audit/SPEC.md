@@ -23,23 +23,26 @@ also carry mis-clocked or interleaved windows. It also failed 18 symbols, mostly
 
 ### 1.2 Ingest: why `raw/` gets corrupted (found while scoping v2)
 
-The SF fetcher (`okmich_quant_mt5.utils.mt5_data_fetcher`) works like this:
+The SF fetcher (`okmich_quant_mt5.utils.mt5_data_fetcher`) works on the broker server's wall clock:
 
-- It resumes from `_metadata.json` `last_datetime` and re-fetches an overlap.
-- It merges on **timestamp only** (`keep="last"`).
-- Bars are stamped by `functions.mt5._resolve_broker_tz`. That function decodes the server offset **once per run**
-  from the latest tick, and accepts any value within ±14 h.
+- It resumes from the data file itself and re-fetches its last 12 closed bars. `_metadata.json` is informational; a
+  disagreement with the file is logged.
+- New bars take the file's own tz label before the merge (`keep="last"`). It never decodes the server's offset for an
+  existing file, so neither a stale tick nor a DST change between runs can move a stored bar.
+- The 12 re-fetched bars must come back at the same times with identical prices, or the symbol is refused with
+  nothing written. A fetch cut by the terminal's "Max bars in chart" is refused too.
 
-That leaves two failure modes:
+Two failure modes produced the damage found in `raw/`:
 
 - **The broker's clock moves between runs** (seams at 2024-06-05, 2026-08-30, 2026-10-29). The overlap bars return
-  under different stamps, both copies survive the merge, and we get the repeated blocks and two-level interleaves found
-  on 2026-11-11.
-- **A run starts while the market is closed.** The decode reads a stale tick and locks a wrong offset for the whole
-  run. This is a plausible cause of the AUDUSD/EURCAD Saturday tail, which is Friday data re-stamped ~13.5 h late
-  (hypothesis, not proven).
+  under different stamps, both copies survive a timestamp-only merge, and we get the repeated blocks and two-level
+  interleaves found on 2026-11-11. The SF fetcher now refuses such a run instead of writing it; it does not absorb
+  the move. The handshake (§6.4) does.
+- **A run starts while the market is closed.** A per-run decode from a stale tick locks a wrong offset. This is a
+  plausible cause of the AUDUSD/EURCAD Saturday tail, which is Friday data re-stamped ~13.5 h late (hypothesis, not
+  proven). The SF fetcher no longer decodes the offset for an existing file.
 
-So cleaning `raw/` once is not enough; every future refresh must pass through the same guard (§6.6).
+So `raw/` must be cleaned once, and a broker whose clock moves still needs the handshake on refresh (§6.6).
 
 `functions.mt5` is on the live order path (`okmich_quant_mt5.strategy` imports it). This tool does not modify it and
 does not use its stamping. The stale-tick decode risk also affects live bar stamping. It is reported to the user, not
@@ -198,7 +201,8 @@ plus every window dropped in §6.2–6.3.
 
 **How.** One `FetchAdapter.fetch` per contiguous window, with a margin of ≥12 trusted bars on each side.
 
-**Overlap handshake.** This is required; it is exactly the check the SF fetcher lacks.
+**Overlap handshake.** This is required. The SF fetcher checks only one side at zero offset and refuses on a mismatch;
+the handshake also finds and undoes a constant offset.
 
 1. Match the fetched margin bars to the stored trusted bars by exact OHLC equality.
 2. If the margins agree at a single constant offset k on ≥80% of margin bars on **both** sides, restamp the fetched
@@ -241,7 +245,8 @@ the pre-2024-06-05 bars came from the merged FXIFY-old history (`5-history`, no 
 4. Run §6.1–6.5 on the touched range.
 5. Promote (§6.8).
 
-The SF fetcher keeps serving unprofiled brokers. Offering the handshake to SF is a separate, later decision.
+The SF fetcher keeps serving unprofiled brokers. It refuses a run whose re-fetched bars do not match the stored ones at
+zero offset, so a broker clock change there needs this tool to repair the file.
 
 ### 6.7 Quality flags (sidecar)
 
