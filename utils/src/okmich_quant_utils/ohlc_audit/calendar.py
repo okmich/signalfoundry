@@ -14,7 +14,9 @@ Holiday windows relabel OPEN and THIN slots only, so CLOSED stays strict.
 
 A holiday window is the audit's span: wide enough to cover every observed absence. A rule may also carry closures: the
 part of its window the venue is closed on every observed date, bar the exceptions the profile documents. Closures are
-what a consumer takes out of its trading schedule (``closure_windows``); the audit never reads them.
+what a consumer takes out of its trading schedule (``closure_windows``); the audit never reads them. A rule for an
+unscheduled event (an exchange outage) is ``scheduled=False``: nobody knew of it beforehand, so its closures stay out
+of a trading schedule unless asked for.
 """
 from __future__ import annotations
 
@@ -78,6 +80,7 @@ class HolidayRule:
     end: Anchor
     state: SlotState = SlotState.HOLIDAY
     closures: Sequence[Closure] = ()
+    scheduled: bool = True                      # known in advance; False for an unscheduled event such as an outage
 
     def windows(self, first_year: int, last_year: int) -> list[tuple[pd.Timestamp, pd.Timestamp, dt.date]]:
         return [(self.start.resolve(d), self.end.resolve(d), d) for d in sorted(set(self.dates(first_year, last_year)))]
@@ -170,11 +173,13 @@ def expected_grid(template: SessionTemplate, start: pd.Timestamp, end: pd.Timest
 CLOSURE_COLUMNS = ("start", "end", "rule", "date")
 
 
-def closure_windows(template: SessionTemplate, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+def closure_windows(template: SessionTemplate, start: pd.Timestamp, end: pd.Timestamp,
+                    unscheduled: bool = False) -> pd.DataFrame:
     """The template's closures overlapping [start, end): columns ``start`` and ``end`` (UTC, [start, end)), ``rule`` and
-    ``date`` (the holiday). The frame a trading schedule subtracts, e.g. ``okmich_quant_ml.volatility``'s closures."""
+    ``date`` (the holiday). The frame a trading schedule subtracts, e.g. ``okmich_quant_ml.volatility``'s closures, so
+    only rules known in advance count; ``unscheduled=True`` adds the closures of unscheduled events (outages)."""
     start, end = pd.Timestamp(start).tz_convert("UTC"), pd.Timestamp(end).tz_convert("UTC")
-    rows = [(a, b, rule.name, d) for rule in template.holiday_rules
+    rows = [(a, b, rule.name, d) for rule in template.holiday_rules if rule.scheduled or unscheduled
             for a, b, d in rule.closure_windows(start.year - 1, end.year + 1) if b > start and a < end]
     out = pd.DataFrame(rows, columns=list(CLOSURE_COLUMNS))
     if len(out):

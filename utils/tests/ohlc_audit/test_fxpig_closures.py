@@ -28,8 +28,8 @@ EXCEPTIONS = {
 }
 
 
-def _windows(session: str, start: str, end: str) -> pd.DataFrame:
-    return closure_windows(SESSIONS[session], pd.Timestamp(start, tz="UTC"), pd.Timestamp(end, tz="UTC"))
+def _windows(session: str, start: str, end: str, unscheduled: bool = True) -> pd.DataFrame:
+    return closure_windows(SESSIONS[session], pd.Timestamp(start, tz="UTC"), pd.Timestamp(end, tz="UTC"), unscheduled)
 
 
 def _one(frame: pd.DataFrame, rule: str, date: str, tz: str = NY) -> tuple[str, str]:
@@ -47,6 +47,17 @@ def test_equity_index_closures():
     assert _one(w, "XNYS full closure (trading day)", "2026-04-03") == ("04-03 09:15", "04-03 17:00")     # jobs report
     assert _one(w, "CME Globex outage 2025-11-28", "2025-11-28") == ("11-27 21:45", "11-28 08:30")
     assert _one(w, "CME equity early close 2025-01-09", "2025-01-09") == ("01-09 09:35", "01-09 17:00")
+
+
+def test_an_outage_stays_out_of_a_trading_schedule_unless_asked_for():
+    """Nobody knew of the 2025-11-28 CME outage beforehand: a forecast schedule must not skip it in advance."""
+    scheduled = _windows("us_index", "2025-11-20", "2025-12-05", unscheduled=False)
+    assert "CME Globex outage 2025-11-28" not in set(scheduled["rule"])
+    assert "CME early close (Dec 24, Jul 3, Black Friday)" in set(scheduled["rule"])
+    prof = get_profile("FXPIG-Server", require_data=False)
+    a, b = pd.Timestamp("2025-11-20", tz="UTC"), pd.Timestamp("2025-12-05", tz="UTC")
+    assert "CME Globex outage 2025-11-28" not in set(prof.closures("US500", a, b)["rule"])
+    assert "CME Globex outage 2025-11-28" in set(prof.closures("US500", a, b, unscheduled=True)["rule"])
 
 
 def test_jpn225_and_metals_leave_out_the_days_they_trade():
@@ -100,7 +111,7 @@ def test_closures_hold_on_the_store(symbol):
     utc = prof.clock.to_utc(raw.index, symbol, include_proposed=True)
     bars = pd.DatetimeIndex(np.unique(utc[utc.notna()])).as_unit("ns")
     session = prof.symbol(symbol).session
-    w = prof.closures(symbol, bars[0], bars[-1])
+    w = prof.closures(symbol, bars[0], bars[-1], unscheduled=True)
     w = w[(w["start"] >= bars[0]) & (w["end"] <= bars[-1])]
     inside = np.searchsorted(bars.asi8, pd.DatetimeIndex(w["end"]).asi8) - \
         np.searchsorted(bars.asi8, pd.DatetimeIndex(w["start"]).asi8)

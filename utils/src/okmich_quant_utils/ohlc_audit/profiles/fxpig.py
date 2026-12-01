@@ -122,7 +122,7 @@ def _cme_early_extra(dates, closures: tuple[Closure, ...] = ()) -> HolidayRule:
 
 def _cme_outage(reopen: dt.time) -> HolidayRule:
     return HolidayRule("CME Globex outage 2025-11-28", _CME_OUTAGE_2025, Anchor(-1, t(21, 40), NY), Anchor(0, t(8, 30), NY),
-                       closures=(Closure(Anchor(-1, t(21, 45), NY), Anchor(0, reopen, NY)),))
+                       closures=(Closure(Anchor(-1, t(21, 45), NY), Anchor(0, reopen, NY)),), scheduled=False)
 
 
 # Equity index CFDs: closed through each full closure (Good Friday 2026 only from 09:15, its session for the jobs
