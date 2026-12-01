@@ -57,6 +57,13 @@ def due_anchor(now: pd.Timestamp, refit_days: int = REFIT_DAYS, origin: pd.Times
     return anchors(now, now, refit_days, origin)[0]
 
 
+def previous_anchor(anchor: pd.Timestamp, refit_days: int = REFIT_DAYS) -> pd.Timestamp:
+    """The grid anchor before ``anchor`` (``refit_days`` earlier on the New York wall clock, so a DST change between
+    them does not move it off midnight)."""
+    naive = anchor.tz_convert(NY).tz_localize(None) - pd.Timedelta(days=refit_days)
+    return naive.tz_localize(NY).tz_convert("UTC")
+
+
 def train_start(anchor: pd.Timestamp, months: int = TRAIN_MONTHS) -> pd.Timestamp:
     """First instant of the training window (the study subtracts calendar months from the UTC anchor)."""
     return anchor - pd.DateOffset(months=months)

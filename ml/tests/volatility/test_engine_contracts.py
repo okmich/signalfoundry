@@ -10,13 +10,14 @@ import pytest
 from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, Horizon, Instrument, NextBars, PanelError,
                                         StaleStateError, StateMismatchError, VolConfig, VolEngine, VolState,
                                         due_anchor, hourly_panel, saved_states, schedule_grid)
+from okmich_quant_ml.volatility.schedule import previous_anchor
 from okmich_quant_ml.volatility import state as state_module
 
 from .conftest import NY, synthetic_five_minute
 
 START = pd.Timestamp("2025-03-03", tz=NY)
 ANCHOR = pd.Timestamp("2025-03-31", tz=NY).tz_convert("UTC")          # a refit inside the synthetic history
-COMPARED = ["variance", "expected", "rv_star", "surprise"]
+COMPARED = ["variance", "expected", "rv_star", "surprise", "next_bar"]
 H = pd.Timedelta(hours=1)
 
 
@@ -35,7 +36,7 @@ def test_live_equals_walk_forward_across_a_refit(synthetic_panels, tmp_path):
     walk-forward on every bar, including the bar that closes at the anchor (still the earlier state's)."""
     wf = _wf(synthetic_panels)
     config = VolConfig(symbols=tuple(synthetic_panels))
-    engine = VolEngine(config)
+    engine, last = VolEngine(config), None
     times = [pd.Timestamp("2025-03-28 15:20", tz="UTC")] + [ANCHOR + k * pd.Timedelta(minutes=30) for k in range(6)]
     times += [pd.Timestamp("2025-04-15 08:30", tz="UTC"), pd.Timestamp("2025-05-30 21:00", tz="UTC")]
     for at in times:
@@ -44,8 +45,9 @@ def test_live_equals_walk_forward_across_a_refit(synthetic_panels, tmp_path):
             engine.save(tmp_path)
             engine = VolEngine.load(config, tmp_path)
         forming = {s: p[p.index < at] for s, p in synthetic_panels.items()}
+        issued = engine.forecast(synthetic_panels, at=at, emitted=last)
         for panels in (synthetic_panels, forming):
-            live = engine.forecast(panels, at=at).frame
+            live = engine.forecast(panels, at=at, emitted=last).frame
             assert "realised" not in live.columns
             assert (live["available_at"] <= at).all()
             for s, p in synthetic_panels.items():
@@ -53,6 +55,7 @@ def test_live_equals_walk_forward_across_a_refit(synthetic_panels, tmp_path):
             live = live.set_index(["symbol", "bar", "horizon"]).sort_index()
             assert len(live) == 2 * 3 and live["surprise"].notna().all()
             pd.testing.assert_frame_equal(live[COMPARED], wf.loc[live.index, COMPARED], rtol=1e-12, atol=0)
+        last = issued
 
 
 def test_forecast_reads_only_closed_bars(synthetic_panels):
@@ -114,11 +117,52 @@ def test_surprise_divides_by_the_forecast_actually_emitted(synthetic_panels):
         rv = panel["rv"].reindex(f.index)
         prev = f["variance"].shift(1)
         ok = f["surprise"].notna()
+        assert ok.iloc[0]                                    # seeded from the refit before the run's first anchor
+        ok.iloc[0] = False
         np.testing.assert_allclose(f.loc[ok, "surprise"], rv[ok] / prev[ok], rtol=1e-12)
         first_new = f.index[f.index >= ANCHOR][0]           # the first bar after the refit
         assert f.index.get_loc(first_new) > 0 and ok[first_new]
         old_state_bar = f.index[f.index.get_loc(first_new) - 1]
         assert old_state_bar < ANCHOR
+
+
+@pytest.mark.parametrize("first", [START.tz_convert("UTC"), ANCHOR], ids=["no-dst-gap", "dst-change-in-gap"])
+def test_walk_forward_seeds_the_first_bar_as_live_does(synthetic_panels, first):
+    """The run's first bar: live, holding the refit before the first anchor, divides by that refit's forecast for the
+    bar before; walk-forward fits that refit too and agrees, also when a DST change lies between the two anchors."""
+    config = VolConfig(symbols=tuple(synthetic_panels))
+    wf = VolEngine(config).walk_forward(synthetic_panels, first).forecasts.frame.set_index(["symbol", "bar", "horizon"])
+    assert previous_anchor(ANCHOR) == START.tz_convert("UTC")   # 28 days back across the DST change, midnight NY
+    engine = VolEngine(config).fit(synthetic_panels, as_of=previous_anchor(first))
+    engine = engine.fit(synthetic_panels, as_of=first)
+    for s, p in synthetic_panels.items():
+        bar = p.index[p.index >= first][0]
+        live = engine.forecast(synthetic_panels, at=bar + H).frame
+        row = live[(live["symbol"] == s) & (live["horizon"] == "h1")].iloc[0]
+        assert row["bar"] == bar and np.isfinite(row["surprise"])
+        assert row["surprise"] == pytest.approx(wf.loc[(s, bar, "h1"), "surprise"], rel=1e-12)
+
+
+def test_a_closure_learned_later_cannot_rewrite_the_issued_forecast(synthetic_panels):
+    """b1 never trades and the caller learns of the closure only afterwards. The forecast issued at b0 was for b1, so
+    b2 has no surprise; recomputing with the late closure would wrongly score it against b2."""
+    engine = VolEngine(VolConfig(symbols=("EURUSD",))).fit(synthetic_panels, as_of=ANCHOR)
+    b0 = pd.Timestamp("2025-04-15 10:00", tz="UTC")
+    b1, b2 = b0 + H, b0 + 2 * H
+
+    def h1(result):
+        return result.frame[result.frame["horizon"] == "h1"].iloc[0]
+
+    issued = engine.forecast(synthetic_panels, at=b1)                  # at b0's close
+    assert h1(issued)["bar"] == b0 and h1(issued)["next_bar"] == b1
+    halted = {"EURUSD": synthetic_panels["EURUSD"].drop(b1)}
+    late = {"EURUSD": pd.DataFrame({"start": [b1], "end": [b2]})}
+    logged = engine.forecast(halted, at=b2 + H, closures=late, emitted=issued)
+    recomputed = engine.forecast(halted, at=b2 + H, closures=late)
+    assert h1(logged)["bar"] == b2 and np.isnan(h1(logged)["surprise"])
+    assert np.isfinite(h1(recomputed)["surprise"])
+    same = engine.forecast(synthetic_panels, at=b2, emitted=issued)   # schedule unchanged: log = recomputation
+    assert h1(same)["surprise"] == pytest.approx(h1(engine.forecast(synthetic_panels, at=b2))["surprise"], rel=1e-15)
 
 
 def test_scoring_uses_the_bars_the_forecast_covers(synthetic_panels):

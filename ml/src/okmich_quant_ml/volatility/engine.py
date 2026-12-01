@@ -11,7 +11,10 @@ Time contract (spec §4.7):
   that closes at an anchor is still forecast by the state before it, which is why the engine holds the previous state.
 - A state older than 56 days at the decision time raises ``StaleStateError``.
 - ``surprise`` at t is RV_t over the 1-step forecast actually emitted at the previous kept bar, and only when that
-  forecast was for t (under ``NextBars.SCHEDULE`` it was for the next scheduled bar, which a gap can make another bar).
+  forecast was for t (``next_bar``: under ``NextBars.SCHEDULE`` the next scheduled bar, which a gap can make another
+  bar). Live passes the previous call's result as ``emitted``, so a closure added afterwards cannot rewrite it; without
+  it, the previous bar's forecast is recomputed from the state live for it. ``walk_forward`` fits the anchor before its
+  first window too, only to issue that forecast for the first bar.
 - ``walk_forward`` also returns ``realised``, V_{t,h} over the same bars the forecast covers: the next h scheduled bars
   (NaN when any of them is missing from the panel) or, under ``NextBars.PANEL``, the next h kept rows. Live forecasts
   carry no outcome.
@@ -34,13 +37,13 @@ from okmich_quant_ml.volatility.forecasters import (MIN_TRAIN_WEEKS, Horizon, Sy
                                                     forward_sum, predict_linear)
 from okmich_quant_ml.volatility.instruments import FXPIG_INSTRUMENTS, Instrument
 from okmich_quant_ml.volatility.schedule import (HOUR, REFIT_DAYS, TRAIN_MONTHS, NextBars, ScheduleGrid, anchors,
-                                                 due_anchor, train_start)
+                                                 due_anchor, previous_anchor, train_start)
 from okmich_quant_ml.volatility.state import VolState, saved_states
 
 MAX_STATE_AGE = pd.Timedelta(days=56)
 NO_BAR = np.iinfo(np.int64).min
 FORECAST_COLUMNS = ["symbol", "bar", "horizon", "variance", "vol", "expected", "rv_star", "surprise", "model",
-                    "available_at"]
+                    "available_at", "next_bar"]
 
 
 class ForecasterKind(enum.StrEnum):
@@ -173,21 +176,26 @@ def _block(panel: pd.DataFrame, inst: Instrument, fit: SymbolFit, p0: int, p1: i
     return _Block(np.arange(p0, p1), bars, variance, realised, s[rows], rv_star[rows], rv[rows], target)
 
 
-def _assemble(symbol: str, blocks: list[_Block], horizons: tuple[Horizon, ...], lead: int,
-              with_realised: bool) -> pd.DataFrame:
+def _assemble(symbol: str, blocks: list[_Block], horizons: tuple[Horizon, ...], lead: int, with_realised: bool,
+              seed: tuple[float, int] | None = None) -> pd.DataFrame:
     """The long frame of ``blocks`` (ascending, contiguous panel rows) without their first ``lead`` rows, with
-    ``surprise`` from the 1-step forecast emitted at the previous row when it was for this bar."""
+    ``surprise`` from the 1-step forecast emitted at the previous row when it was for this bar. ``seed`` is the
+    (variance, next bar) of the 1-step forecast emitted at the row before the first block row."""
     pos = np.concatenate([b.positions for b in blocks])
     bars = pd.DatetimeIndex(np.concatenate([b.bars.asi8 for b in blocks])).tz_localize("UTC")
     rv = np.concatenate([b.rv for b in blocks])
+    target = np.concatenate([b.target for b in blocks])
     surprise = np.full(len(pos), np.nan)
     if Horizon.H1 in horizons:
         h1 = np.concatenate([b.variance[Horizon.H1] for b in blocks])
-        target = np.concatenate([b.target for b in blocks])
         k = np.arange(1, len(pos))
         ok = (pos[k - 1] == pos[k] - 1) & (target[k - 1] == bars.asi8[k])
         surprise[k[ok]] = rv[k[ok]] / h1[k[ok] - 1]
+        if seed is not None and seed[1] == bars.asi8[0]:
+            surprise[0] = rv[0] / seed[0]
     n, k_h = len(pos) - lead, len(horizons)
+    nxt = target[lead:].astype("datetime64[ns]")
+    nxt[target[lead:] == NO_BAR] = np.datetime64("NaT")
     variance = np.concatenate([np.concatenate([b.variance[hz] for b in blocks])[lead:] for hz in horizons])
     bar = np.tile(bars.asi8[lead:], k_h)
     columns = {"symbol": np.full(n * k_h, symbol, dtype=object),
@@ -198,7 +206,8 @@ def _assemble(symbol: str, blocks: list[_Block], horizons: tuple[Horizon, ...], 
                "rv_star": np.tile(np.concatenate([b.rv_star for b in blocks])[lead:], k_h),
                "surprise": np.tile(surprise[lead:], k_h),
                "model": np.full(n * k_h, str(ForecasterKind.HAR_SEASONAL), dtype=object),
-               "available_at": pd.DatetimeIndex(bar + HOUR.value).tz_localize("UTC")}
+               "available_at": pd.DatetimeIndex(bar + HOUR.value).tz_localize("UTC"),
+               "next_bar": pd.DatetimeIndex(np.tile(nxt, k_h)).tz_localize("UTC")}
     if with_realised:
         columns["realised"] = np.concatenate([np.concatenate([b.realised[hz] for b in blocks])[lead:]
                                               for hz in horizons])
@@ -255,9 +264,12 @@ class VolEngine:
 
     # -- forecasts ------------------------------------------------------------------------------------------------
     def forecast(self, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp | None = None,
-                 closures: Mapping[str, pd.DataFrame] | None = None) -> VolForecast:
+                 closures: Mapping[str, pd.DataFrame] | None = None, emitted: VolForecast | None = None) -> VolForecast:
         """Forecasts from the latest bar closed by ``at`` for every configured symbol, on the trading schedule less
-        ``closures`` (per symbol, [start, end) windows). ``at=None`` takes every panel row as closed."""
+        ``closures`` (per symbol, [start, end) windows). ``at=None`` takes every panel row as closed. ``emitted`` is
+        what an earlier call returned (live: the previous call, or the forecast log after a restart): ``surprise``
+        then divides by the 1-step forecast actually issued at the previous kept bar; a symbol without that row in
+        ``emitted`` recomputes it from the state live for that bar."""
         if self.state is None:
             raise VolError("fit or load a state first")
         closures = closures or {}
@@ -283,6 +295,11 @@ class VolEngine:
             if fit is None:
                 raise PanelError(f"{s}: the state anchored at {state.anchor} holds no fit (under 4 weeks of bars)")
             grid = ScheduleGrid(inst, idx[max(p - 2, 0)], bar, closures.get(s))
+            seed = _emitted_h1(emitted, s, idx[p - 2]) if emitted is not None and p >= 2 else None
+            if seed is not None:
+                block = _block(panel, inst, fit, p - 1, p, self.config.horizons, NextBars.SCHEDULE, grid, False)
+                frames.append(_assemble(s, [block], self.config.horizons, 0, False, seed))
+                continue
             blocks, lead, q0 = [], 0, p - 1
             if p >= 2:
                 prev_state = self._active(idx[p - 2])
@@ -313,6 +330,7 @@ class VolEngine:
         marks = anchors(start, end, self.config.refit_days)
         windows = list(zip(marks[:-1], marks[1:]))
         states = tuple(self._fit_at(panels, a, k) for k, (a, _) in enumerate(windows))
+        seed_state = None                                    # the anchor before the first window, fitted on demand
         frames = []
         for s in self.config.symbols:
             panel, inst = panels[s], self.config.instruments[s]
@@ -322,14 +340,26 @@ class VolEngine:
                 first = int(idx.searchsorted(max(marks[0], start)))
                 grid = ScheduleGrid(inst, idx[max(first - 1, 0)], end, closures.get(s))
             blocks, lead = [], 0
-            for state, (a, b) in zip(states, windows):
+            for k, (state, (a, b)) in enumerate(zip(states, windows)):
                 fit = state.fits.get(s)
                 p0 = max(int(idx.searchsorted(a)), int(idx.searchsorted(start)))
                 p1 = min(int(idx.searchsorted(b)), int(idx.searchsorted(end, side="right")))
                 if fit is None or p0 >= p1:
                     continue
-                if not blocks and p0 > 0 and idx[p0 - 1] >= a:   # the bar before the first origin: its 1-step forecast
-                    p0, lead = p0 - 1, 1
+                if not blocks and p0 > 0:                    # the bar before the first origin: its 1-step forecast,
+                    before = idx[p0 - 1]                     # from the state live for it, as live holds it
+                    if before >= a:
+                        p0, lead = p0 - 1, 1
+                    else:
+                        prior_anchor = previous_anchor(a, self.config.refit_days)
+                        if k == 0 and seed_state is None and before >= prior_anchor:
+                            seed_state = self._fit_at(panels, prior_anchor, -1)
+                        prior = seed_state if k == 0 else states[k - 1]
+                        prior_fit = None if prior is None or before < prior.anchor else prior.fits.get(s)
+                        if prior_fit is not None:
+                            blocks.append(_block(panel, inst, prior_fit, p0 - 1, p0, self.config.horizons, mode,
+                                                 grid, True))
+                            lead = 1
                 blocks.append(_block(panel, inst, fit, p0, p1, self.config.horizons, mode, grid, True))
             if blocks:
                 frames.append(_assemble(s, blocks, self.config.horizons, lead, True))
@@ -356,6 +386,16 @@ class VolEngine:
         if previous is not None and previous.config_hash != state.config_hash:
             previous = None
         return cls(config, state, previous)
+
+
+def _emitted_h1(emitted: VolForecast, symbol: str, bar: pd.Timestamp) -> tuple[float, int] | None:
+    """(variance, next bar in UTC ns) of the 1-step forecast ``emitted`` issued for ``symbol`` at ``bar``."""
+    f = emitted.frame
+    row = f[(f["symbol"] == symbol) & (f["horizon"] == str(Horizon.H1)) & (f["bar"] == bar)]
+    if row.empty:
+        return None
+    nxt = row["next_bar"].iloc[0]
+    return float(row["variance"].iloc[0]), NO_BAR if pd.isna(nxt) else pd.Timestamp(nxt).as_unit("ns").value
 
 
 def _check_attachable(config: VolConfig, state: VolState) -> None:

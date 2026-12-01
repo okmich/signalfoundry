@@ -47,7 +47,7 @@ engine = VolEngine.load(config, state_dir)                   # the latest snapsh
 if (anchor := engine.due_anchor(now)) is not None:
     engine = engine.fit(panels, as_of=anchor)                # keeps the held state as the previous one
     engine.save(state_dir)
-forecast = engine.forecast(panels, at=now, closures=closures)
+forecast = engine.forecast(panels, at=now, closures=closures, emitted=last)   # last: the previous call's result
 ```
 
 `closures` maps a symbol to its venue's closure windows (columns `start`, `end`, timezone-aware): holidays and early
@@ -74,8 +74,11 @@ bar that closes at an anchor is forecast by the earlier state.
 - **Outcomes.** `walk_forward` adds `realised`, V_{t,h} over the bars the forecast covers: the next h scheduled bars,
   NaN when one of them is missing from the panel (a thin hour, or a closure the caller did not pass), or the next h
   kept rows under `NextBars.PANEL`. Live forecasts carry no outcome.
-- **Surprise.** RV_t over the 1-step forecast actually emitted at the previous kept bar, by the state live then; NaN
-  when that forecast was for another bar (a scheduled hour missing in between) or no held state was live for it.
+- **Surprise.** RV_t over the 1-step forecast actually issued at the previous kept bar; NaN when that forecast was for
+  another bar (its `next_bar`, the first bar a forecast covers, is not t) or none was issued. Live reads it from
+  `emitted` (the previous call, or the forecast log after a restart), so a closure learned afterwards cannot rewrite it;
+  a symbol missing from `emitted` recomputes it from the state live for that bar. `walk_forward` also fits the anchor
+  before its first window, only to issue that forecast for its first bar.
 - **State files.** One folder per anchor, written to a hidden temporary folder and renamed into place, so a reader
   sees a complete snapshot or none. Fitted arrays and mappings are read-only.
 
