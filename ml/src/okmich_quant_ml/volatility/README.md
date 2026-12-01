@@ -85,15 +85,23 @@ bar that closes at an anchor is forecast by the earlier state.
   `forecast(at)` forecasts from the latest bar closed by `at` (default: the system clock). A forecast made with bar t
   has `available_at` = t + 1 h. `features()` is sorted by `available_at` across symbols for
   `pd.merge_asof(..., by="symbol")`.
-- **Stale feed.** `forecast` raises `StaleDataError` when more than `max_missing_hours` (default 2) scheduled hours
-  have closed since the latest bar: the feed has stopped. A weekend or a passed closure is not a missing hour.
+- **Stale feed.** A symbol fails with `StaleDataError` when more than `max_missing_hours` (default 2) scheduled hours
+  have closed since its latest bar: the feed has stopped. A weekend or a passed closure is not a missing hour.
+- **One symbol never stops the others.** A refit fits every symbol it can and names each other one, with the reason, in
+  `state.skipped` (no panel, under 4 weeks of training bars, flat prices); `fit` raises `PanelError` only when no
+  symbol can be fitted. `forecast` returns the symbols it could forecast and maps each other one to its error in
+  `failed` (`StaleDataError`, `PanelError`, ...); it raises the first symbol's error only when every symbol failed.
+  `walk_forward` names a symbol it never forecast in `forecasts.failed`.
 - **Units.** `variance` is the sum of squared hourly log returns expected over the horizon (not annualised).
 - **Refits.** Every 28 days at Monday 00:00 New York on the grid `anchor_origin` + 28k days (default 2025-03-03, the
   study's), on the 12 months before the anchor.
 - **Which state.** The forecast for bar t uses the state of the latest anchor at or before t, in live and walk-forward
-  alike. The engine holds the live state and the one before it. A state anchored after the bar raises
-  `StateMismatchError`, and so does one fitted under another config or instrument definition (the config digest covers
-  the instruments). A state older than 56 days at the decision time raises `StaleStateError`.
+  alike. The engine holds the live state and the one before it: `fit` keeps the two latest anchors among those and the
+  new fit (after the held state, the held state becomes the previous one; at a held anchor, the new fit replaces it;
+  between the two, it replaces the previous one; before both, `ValueError`). A symbol whose bar no held state was live
+  for fails with `StateMismatchError`, and one whose state is older than 56 days at the decision time with
+  `StaleStateError`. Attaching a state fitted under another config or instrument definition raises
+  `StateMismatchError` (the config digest covers the instruments).
 - **Next bars.** Live and research use the instrument's trading schedule less the caller's closures
   (`NextBars.SCHEDULE`); an hour with under 50 open minutes leaves the schedule. `NextBars.PANEL` reproduces the
   study's convention (the next kept rows) and is for parity checks in `walk_forward` only. Training targets are the

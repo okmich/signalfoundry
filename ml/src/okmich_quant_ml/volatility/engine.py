@@ -10,6 +10,13 @@ Time contract (spec §4.7):
 - The forecast for bar t uses the state of the latest anchor at or before t, in live and in walk-forward alike. The bar
   that closes at an anchor is still forecast by the state before it, which is why the engine holds the previous state.
 - A state older than 56 days at the decision time raises ``StaleStateError``.
+- ``fit`` keeps the two latest anchors among the held states and the new fit: a fit after the held state makes that
+  state the previous one, a fit at a held anchor replaces it, and a fit between the two held anchors replaces the
+  previous state. A fit before the previous state raises ``ValueError``.
+- One symbol never stops the others. A refit records each symbol it cannot fit, and why, in ``VolState.skipped``;
+  ``fit`` raises ``PanelError`` only when no symbol can be fitted. ``forecast`` returns the symbols it could forecast
+  and puts each other symbol's error in ``VolForecast.failed``; it raises (the first symbol's error) only when no
+  symbol could be forecast.
 - ``surprise`` at t is RV_t over the 1-step forecast actually emitted at the previous kept bar, and only when that
   forecast was for t (``next_bar``: under ``NextBars.SCHEDULE`` the next scheduled bar, which a gap can make another
   bar). Live passes the previous call's result as ``emitted``, so a closure added afterwards cannot rewrite it; without
@@ -107,9 +114,15 @@ class VolConfig:
 
 @dataclass(frozen=True)
 class VolForecast:
-    """One row per symbol × bar × horizon (spec §4.5); ``walk_forward`` adds ``realised`` (V_{t,h})."""
+    """One row per symbol × bar × horizon (spec §4.5); ``walk_forward`` adds ``realised`` (V_{t,h}). ``failed`` maps
+    each configured symbol without rows to the error that stopped it (``StaleDataError`` for a stopped feed,
+    ``PanelError`` for no panel, no closed bar or no fit, ...)."""
 
     frame: pd.DataFrame
+    failed: Mapping[str, VolError] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "failed", MappingProxyType(dict(self.failed)))
 
     def wide(self, column: str = "variance") -> pd.DataFrame:
         return self.frame.pivot_table(index=["symbol", "bar"], columns="horizon", values=column, observed=True)
@@ -238,15 +251,30 @@ class VolEngine:
 
     # -- refit ----------------------------------------------------------------------------------------------------
     def _fit_at(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, refit_index: int) -> VolState:
+        """The state at ``anchor``: a fit for every symbol that supports one, the reason for every other symbol."""
         cfg = self.config
-        fits = {}
+        fits, skipped = {}, {}
         for s in cfg.symbols:
             if s not in panels:
-                raise PanelError(f"no panel for {s}")
-            f = fit_symbol(panels[s], cfg.instruments[s], anchor, cfg.horizons, cfg.train_months)
-            if f is not None:
+                skipped[s] = "no panel"
+                continue
+            try:
+                f = fit_symbol(panels[s], cfg.instruments[s], anchor, cfg.horizons, cfg.train_months)
+            except (PanelError, np.linalg.LinAlgError) as exc:
+                skipped[s] = str(exc)
+                continue
+            if f is None:
+                skipped[s] = f"under {MIN_TRAIN_WEEKS} weeks of training bars"
+            else:
                 fits[s] = f
-        return VolState(anchor, train_start(anchor, cfg.train_months), refit_index, cfg.digest(), fits)
+        return VolState(anchor, train_start(anchor, cfg.train_months), refit_index, cfg.digest(), fits,
+                        skipped=skipped)
+
+    def _fit_some(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, refit_index: int) -> VolState:
+        state = self._fit_at(panels, anchor, refit_index)
+        if not state.fits:
+            raise PanelError(f"no symbol can be fitted at {anchor}: {dict(state.skipped)}")
+        return state
 
     def _utc(self, ts: pd.Timestamp | str | None) -> pd.Timestamp:
         """A caller's time in UTC: aware as it is, naive with the config's ``utc_offset``; None is now."""
@@ -255,16 +283,25 @@ class VolEngine:
         return to_utc(pd.Timestamp(ts), self.config.utc_offset if pd.Timestamp(ts).tz is None else None)
 
     def fit(self, panels: Mapping[str, pd.DataFrame], as_of: pd.Timestamp) -> "VolEngine":
-        """A new engine holding the state fitted on the bars closed by ``as_of`` in the ``train_months`` before it (use
-        a grid anchor, see ``due_anchor``), with the held state kept as the previous one."""
+        """A new engine with the state fitted on the bars closed by ``as_of`` in the ``train_months`` before it (use
+        a grid anchor, see ``due_anchor``). It keeps the two latest anchors among the held states and the new one: after
+        the held state, the held state becomes the previous one; at a held anchor, the new fit replaces that state;
+        between the previous and the held anchor, it replaces the previous state. Before the previous state it raises
+        ``ValueError``. A symbol that cannot be fitted is skipped and named in ``state.skipped``; ``PanelError`` when no
+        symbol can be fitted."""
         as_of = self._utc(as_of)
-        if self.state is None:
-            return VolEngine(self.config, self._fit_at(panels, as_of, 0))
-        new = self._fit_at(panels, as_of, self.state.refit_index + 1)
-        if self.state.anchor < as_of:
-            return VolEngine(self.config, new, self.state)
-        previous = self.previous if self.previous is not None and self.previous.anchor < as_of else None
-        return VolEngine(self.config, new, previous)
+        held, prev = self.state, self.previous
+        if held is None:
+            return VolEngine(self.config, self._fit_some(panels, as_of, 0))
+        if as_of > held.anchor:
+            return VolEngine(self.config, self._fit_some(panels, as_of, held.refit_index + 1), held)
+        if as_of == held.anchor:
+            return VolEngine(self.config, self._fit_some(panels, as_of, held.refit_index), prev)
+        if prev is not None and as_of < prev.anchor:
+            raise ValueError(f"as_of {as_of} is before both held states ({prev.anchor}, {held.anchor}); start an engine "
+                             f"from the states of that time instead")
+        index = prev.refit_index if prev is not None and as_of == prev.anchor else held.refit_index - 1
+        return VolEngine(self.config, held, self._fit_some(panels, as_of, index))
 
     def due_anchor(self, now: pd.Timestamp | None = None) -> pd.Timestamp | None:
         """The grid anchor a refit is owed for at ``now`` (default: the system clock), or None when the held state is
@@ -284,59 +321,73 @@ class VolEngine:
                  closures: Mapping[str, pd.DataFrame] | None = None, emitted: VolForecast | None = None) -> VolForecast:
         """Forecasts from the latest bar closed by ``at`` (default: the system clock; naive times use the config's
         ``utc_offset``) for every configured symbol, on the trading schedule less ``closures`` (per symbol, [start, end)
-        windows). Raises ``StaleDataError`` when more than ``max_missing_hours`` scheduled hours have closed since the
-        latest bar (a stopped feed). ``emitted`` is
-        what an earlier call returned (live: the previous call, or the forecast log after a restart): ``surprise``
-        then divides by the 1-step forecast actually issued at the previous kept bar; a symbol without that row in
-        ``emitted`` recomputes it from the state live for that bar."""
+        windows). ``emitted`` is what an earlier call returned (live: the previous call, or the forecast log after a
+        restart): ``surprise`` then divides by the 1-step forecast actually issued at the previous kept bar; a symbol
+        without that row in ``emitted`` recomputes it from the state live for that bar.
+
+        A symbol that cannot be forecast leaves the result and its error goes in ``failed``: ``StaleDataError`` when more
+        than ``max_missing_hours`` scheduled hours have closed since its latest bar (a stopped feed), ``PanelError`` for
+        no panel, no closed bar or no fit in the state, ``StateMismatchError`` or ``StaleStateError`` when no usable state
+        was live for its bar. When no symbol can be forecast, the first symbol's error is raised."""
         if self.state is None:
             raise VolError("fit or load a state first")
         at = self._utc(at)
         closures = closures or {}
-        frames = []
+        frames, failed = [], {}
         for s in self.config.symbols:
-            if s not in panels:
-                raise PanelError(f"no panel for {s}")
-            panel, inst = panels[s], self.config.instruments[s]
-            idx = panel.index
-            p = int(idx.searchsorted(at - HOUR, side="right"))
-            if p == 0:
-                raise PanelError(f"{s}: no bar closed by {at}")
-            bar = idx[p - 1]
-            decision = at
-            state = self._active(bar)
-            if state is None:
-                raise StateMismatchError(f"{s}: no held state was live for the bar at {bar}; the held anchors are "
-                                         f"{[str(st.anchor) for st in (self.state, self.previous) if st is not None]}")
-            if decision - state.anchor > MAX_STATE_AGE:
-                raise StaleStateError(f"the state anchored at {state.anchor} is {decision - state.anchor} old at "
-                                      f"{decision} (limit {MAX_STATE_AGE.days} days)")
-            fit = state.fits.get(s)
-            if fit is None:
-                raise PanelError(f"{s}: the state anchored at {state.anchor} holds no fit (under 4 weeks of bars)")
-            grid = ScheduleGrid(inst, idx[max(p - 2, 0)], max(bar, at), closures.get(s))
-            missed = int(grid.grid.searchsorted(at - HOUR, side="right") - grid.grid.searchsorted(bar, side="right"))
-            if missed > self.config.max_missing_hours:
-                raise StaleDataError(f"{s}: the latest closed bar opened at {bar}; {missed} scheduled hours have closed "
-                                     f"since, by {at} (limit {self.config.max_missing_hours}): the feed has stopped")
-            seed = _emitted_h1(emitted, s, idx[p - 2]) if emitted is not None and p >= 2 else None
-            if seed is not None:
-                block = _block(panel, inst, fit, p - 1, p, self.config.horizons, NextBars.SCHEDULE, grid, False)
-                frames.append(_assemble(s, [block], self.config.horizons, 0, False, seed))
-                continue
-            blocks, lead, q0 = [], 0, p - 1
-            if p >= 2:
-                prev_state = self._active(idx[p - 2])
-                prev_fit = None if prev_state is None else prev_state.fits.get(s)
-                if prev_fit is fit:
-                    q0, lead = p - 2, 1
-                elif prev_fit is not None:
-                    blocks.append(_block(panel, inst, prev_fit, p - 2, p - 1, self.config.horizons,
-                                         NextBars.SCHEDULE, grid, False))
-                    lead = 1
-            blocks.append(_block(panel, inst, fit, q0, p, self.config.horizons, NextBars.SCHEDULE, grid, False))
-            frames.append(_assemble(s, blocks, self.config.horizons, lead, False))
-        return VolForecast(pd.concat(frames, ignore_index=True))
+            try:
+                frames.append(self._forecast_symbol(s, panels, at, closures.get(s), emitted))
+            except VolError as exc:
+                failed[s] = exc
+        if not frames:
+            first = failed[self.config.symbols[0]]
+            if len(failed) > 1:
+                first.add_note("every symbol failed: " + "; ".join(f"{s}: {e}" for s, e in failed.items()))
+            raise first
+        return VolForecast(pd.concat(frames, ignore_index=True), failed)
+
+    def _forecast_symbol(self, s: str, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp,
+                         closures: pd.DataFrame | None, emitted: VolForecast | None) -> pd.DataFrame:
+        if s not in panels:
+            raise PanelError(f"no panel for {s}")
+        panel, inst = panels[s], self.config.instruments[s]
+        idx = panel.index
+        p = int(idx.searchsorted(at - HOUR, side="right"))
+        if p == 0:
+            raise PanelError(f"{s}: no bar closed by {at}")
+        bar = idx[p - 1]
+        state = self._active(bar)
+        if state is None:
+            raise StateMismatchError(f"{s}: no held state was live for the bar at {bar}; the held anchors are "
+                                     f"{[str(st.anchor) for st in (self.state, self.previous) if st is not None]}")
+        if at - state.anchor > MAX_STATE_AGE:
+            raise StaleStateError(f"the state anchored at {state.anchor} is {at - state.anchor} old at {at} (limit "
+                                  f"{MAX_STATE_AGE.days} days)")
+        fit = state.fits.get(s)
+        if fit is None:
+            reason = state.skipped.get(s, "not fitted")
+            raise PanelError(f"{s}: the state anchored at {state.anchor} holds no fit ({reason})")
+        grid = ScheduleGrid(inst, idx[max(p - 2, 0)], max(bar, at), closures)
+        missed = int(grid.grid.searchsorted(at - HOUR, side="right") - grid.grid.searchsorted(bar, side="right"))
+        if missed > self.config.max_missing_hours:
+            raise StaleDataError(f"{s}: the latest closed bar opened at {bar}; {missed} scheduled hours have closed "
+                                 f"since, by {at} (limit {self.config.max_missing_hours}): the feed has stopped")
+        horizons = self.config.horizons
+        seed = _emitted_h1(emitted, s, idx[p - 2]) if emitted is not None and p >= 2 else None
+        if seed is not None:
+            block = _block(panel, inst, fit, p - 1, p, horizons, NextBars.SCHEDULE, grid, False)
+            return _assemble(s, [block], horizons, 0, False, seed)
+        blocks, lead, q0 = [], 0, p - 1
+        if p >= 2:
+            prev_state = self._active(idx[p - 2])
+            prev_fit = None if prev_state is None else prev_state.fits.get(s)
+            if prev_fit is fit:
+                q0, lead = p - 2, 1
+            elif prev_fit is not None:
+                blocks.append(_block(panel, inst, prev_fit, p - 2, p - 1, horizons, NextBars.SCHEDULE, grid, False))
+                lead = 1
+        blocks.append(_block(panel, inst, fit, q0, p, horizons, NextBars.SCHEDULE, grid, False))
+        return _assemble(s, blocks, horizons, lead, False)
 
     def walk_forward(self, panels: Mapping[str, pd.DataFrame], start: pd.Timestamp, end: pd.Timestamp | None = None,
                      next_bars: NextBars | None = None,
@@ -357,7 +408,7 @@ class VolEngine:
         windows = list(zip(marks[:-1], marks[1:]))
         states = tuple(self._fit_at(panels, a, k) for k, (a, _) in enumerate(windows))
         seed_state = None                                    # the anchor before the first window, fitted on demand
-        frames = []
+        frames, failed = [], {}
         for s in self.config.symbols:
             panel, inst = panels[s], self.config.instruments[s]
             idx = panel.index
@@ -389,10 +440,13 @@ class VolEngine:
                 blocks.append(_block(panel, inst, fit, p0, p1, self.config.horizons, mode, grid, True))
             if blocks:
                 frames.append(_assemble(s, blocks, self.config.horizons, lead, True))
+            else:
+                reasons = sorted({st.skipped[s] for st in states if s in st.skipped})
+                failed[s] = PanelError(f"{s}: no forecast in [{start}, {end}]: {'; '.join(reasons) or 'no bars'}")
         if not frames:
             raise PanelError(f"no symbol has {MIN_TRAIN_WEEKS} weeks of training bars before an anchor in "
                              f"[{start}, {end}]")
-        return WalkForward(VolForecast(pd.concat(frames, ignore_index=True)), states)
+        return WalkForward(VolForecast(pd.concat(frames, ignore_index=True), failed), states)
 
     # -- persistence ----------------------------------------------------------------------------------------------
     def save(self, directory: Path) -> Path:

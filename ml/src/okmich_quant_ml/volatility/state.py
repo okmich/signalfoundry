@@ -6,6 +6,9 @@ a reader sees a complete snapshot or none. A re-save of an anchor publishes a ne
 (``<anchor>.1``, ``<anchor>.2``, ...) and only then removes the superseded one, so the anchor stays loadable at every
 moment; readers take the newest complete version of each anchor. An interrupted save leaves every earlier snapshot
 loadable.
+
+``skipped`` names each configured symbol the refit could not fit and why (no panel, under 4 weeks of training bars,
+flat prices); the other symbols' fits are unaffected.
 """
 from __future__ import annotations
 
@@ -26,7 +29,7 @@ from okmich_quant_ml.volatility.forecasters import HarFit, Horizon, SymbolFit
 from okmich_quant_ml.volatility.instruments import Instrument
 from okmich_quant_ml.volatility.profile import SeasonalProfile
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 STATE_FILE, ARRAYS_FILE = "state.json", "arrays.npz"
 SNAPSHOT_FORMAT = "%Y%m%dT%H%MZ"
 
@@ -39,9 +42,11 @@ class VolState:
     config_hash: str
     fits: Mapping[str, SymbolFit] = field(default_factory=dict)
     code_version: str = ""
+    skipped: Mapping[str, str] = field(default_factory=dict)       # symbol -> why the refit holds no fit for it
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "fits", MappingProxyType(dict(self.fits)))
+        object.__setattr__(self, "skipped", MappingProxyType(dict(self.skipped)))
 
     def save(self, directory: Path) -> Path:
         root = Path(directory)
@@ -59,7 +64,8 @@ class VolState:
                           "floor_star": f.floor_star, "har": har}
         header = {"schema_version": SCHEMA_VERSION, "code_version": self.code_version,
                   "anchor": self.anchor.isoformat(), "train_start": self.train_start.isoformat(),
-                  "refit_index": self.refit_index, "config_hash": self.config_hash, "symbols": symbols}
+                  "refit_index": self.refit_index, "config_hash": self.config_hash, "symbols": symbols,
+                  "skipped": dict(self.skipped)}
         existing = [p for p in root.iterdir() if p.is_dir() and _snapshot_key(p.name, name) is not None]
         version = 1 + max(_snapshot_key(p.name, name) for p in existing) if existing else 0
         tmp = root / f".{name}.{uuid.uuid4().hex}.tmp"
@@ -95,7 +101,7 @@ class VolState:
             fits[s] = SymbolFit(s, Instrument.from_record(meta["instrument"]), profile, float(meta["floor_raw"]),
                                 float(meta["floor_star"]), har)
         return cls(pd.Timestamp(header["anchor"]), pd.Timestamp(header["train_start"]), int(header["refit_index"]),
-                   header["config_hash"], fits, header.get("code_version", ""))
+                   header["config_hash"], fits, header.get("code_version", ""), header.get("skipped", {}))
 
 
 def _snapshot_key(folder: str, anchor: str | None = None) -> int | None:

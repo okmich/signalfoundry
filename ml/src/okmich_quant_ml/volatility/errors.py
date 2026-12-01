@@ -1,7 +1,8 @@
 """Errors raised by the volatility toolkit. Every error subclasses ``VolError``.
 
-Data and clock errors always raise. With ``Fallback.AUTO``, calendar and pool errors at forecast time turn into an F1
-forecast instead (the result says so).
+Panel building raises on any data or clock error. One symbol never stops the others in the engine: a refit names each
+symbol it cannot fit in ``VolState.skipped``, and a forecast puts each symbol's error in ``VolForecast.failed``. Either
+raises only when no symbol succeeds.
 """
 from __future__ import annotations
 

@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, Horizon, Instrument, NextBars, PanelError,
+from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, Horizon, Instrument, NextBars, PanelError, StaleDataError,
                                         StaleStateError, StateMismatchError, VolConfig, VolEngine, VolState,
                                         due_anchor, hourly_panel, saved_states, schedule_grid)
 from okmich_quant_ml.volatility.schedule import previous_anchor
@@ -250,6 +250,72 @@ def test_data_failure_paths(synthetic_panels):
     short = {s: p[p.index >= START - pd.Timedelta(days=14)] for s, p in synthetic_panels.items()}
     with pytest.raises(PanelError):
         VolEngine(VolConfig(symbols=tuple(short))).walk_forward(short, START, START + pd.Timedelta(days=20))
+
+
+def test_a_symbol_that_cannot_be_fitted_never_stops_the_others(synthetic_panels, tmp_path):
+    """BTCUSDT has 10 days of bars and GBPUSD no panel: the refit fits EURUSD and records why it skipped the other two;
+    the reasons survive a save, and a forecast returns EURUSD with each other symbol's error in ``failed``."""
+    config = VolConfig(symbols=("EURUSD", "BTCUSDT", "GBPUSD"))
+    btc = synthetic_panels["BTCUSDT"]
+    panels = {"EURUSD": synthetic_panels["EURUSD"], "BTCUSDT": btc[btc.index >= ANCHOR - pd.Timedelta(days=10)]}
+    engine = VolEngine(config).fit(panels, as_of=ANCHOR)
+    assert set(engine.state.fits) == {"EURUSD"}
+    assert engine.state.skipped == {"BTCUSDT": "under 4 weeks of training bars", "GBPUSD": "no panel"}
+    engine.save(tmp_path)
+    assert VolEngine.load(config, tmp_path).state.skipped == engine.state.skipped
+    result = engine.forecast(panels, at=pd.Timestamp("2025-04-15 08:30", tz="UTC"))
+    assert set(result.frame["symbol"]) == {"EURUSD"} and set(result.failed) == {"BTCUSDT", "GBPUSD"}
+    assert isinstance(result.failed["BTCUSDT"], PanelError) and "under 4 weeks" in str(result.failed["BTCUSDT"])
+    assert "no panel" in str(result.failed["GBPUSD"])
+    with pytest.raises(PanelError, match="no symbol can be fitted"):
+        VolEngine(VolConfig(symbols=("BTCUSDT", "GBPUSD"))).fit(panels, as_of=ANCHOR)
+
+
+def test_flat_prices_skip_only_that_symbol():
+    inst = FXPIG_INSTRUMENTS["EURUSD"]
+    long = synthetic_five_minute("2024-01-01", "2025-04-01", seed=3)
+    flat = long.assign(open=1.1, high=1.1, low=1.1, close=1.1)
+    flat.iloc[::997, flat.columns.get_loc("close")] = 1.1001
+    panels = {"EURUSD": hourly_panel(flat, inst), "GBPUSD": hourly_panel(long, FXPIG_INSTRUMENTS["GBPUSD"])}
+    state = VolEngine(VolConfig(symbols=("EURUSD", "GBPUSD"))).fit(panels, as_of=ANCHOR).state
+    assert set(state.fits) == {"GBPUSD"} and "flat" in state.skipped["EURUSD"]
+
+
+def test_a_stopped_feed_fails_only_its_symbol(synthetic_panels):
+    engine = VolEngine(VolConfig(symbols=tuple(synthetic_panels))).fit(synthetic_panels, as_of=ANCHOR)
+    tuesday = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    fx = synthetic_panels["EURUSD"]
+    panels = {**synthetic_panels, "EURUSD": fx[fx.index < tuesday - pd.Timedelta(hours=6)]}
+    result = engine.forecast(panels, at=tuesday)
+    assert set(result.frame["symbol"]) == {"BTCUSDT"} and isinstance(result.failed["EURUSD"], StaleDataError)
+    assert not engine.forecast(synthetic_panels, at=tuesday).failed
+
+
+def test_walk_forward_names_a_symbol_it_never_forecast(synthetic_panels):
+    btc = synthetic_panels["BTCUSDT"]
+    panels = {"EURUSD": synthetic_panels["EURUSD"], "BTCUSDT": btc[btc.index >= pd.Timestamp("2025-05-20", tz="UTC")]}
+    wf = VolEngine(VolConfig(symbols=tuple(panels))).walk_forward(panels, START, pd.Timestamp("2025-06-01", tz="UTC"))
+    assert set(wf.forecasts.frame["symbol"]) == {"EURUSD"} and "under 4 weeks" in str(wf.forecasts.failed["BTCUSDT"])
+
+
+def test_fit_keeps_the_two_latest_anchors(synthetic_panels):
+    """A fit after the held state demotes it; one at a held anchor replaces it; one between the two held anchors
+    replaces the previous state; one before both raises."""
+    config = VolConfig(symbols=("EURUSD",))
+    start, mid = START.tz_convert("UTC"), pd.Timestamp("2025-03-17", tz=NY).tz_convert("UTC")
+    engine = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR)
+    older = engine.fit(synthetic_panels, as_of=start)                     # backfill: the held state stays live
+    assert (older.state.anchor, older.previous.anchor) == (ANCHOR, start)
+    assert older.state is engine.state
+    between = older.fit(synthetic_panels, as_of=mid)
+    assert (between.state.anchor, between.previous.anchor) == (ANCHOR, mid)
+    again = older.fit(synthetic_panels, as_of=ANCHOR)                     # a refit of the held anchor
+    assert (again.state.anchor, again.previous.anchor) == (ANCHOR, start) and again.state is not older.state
+    assert again.state.refit_index == older.state.refit_index
+    later = older.fit(synthetic_panels, as_of=ANCHOR + pd.Timedelta(days=28))
+    assert (later.state.anchor, later.previous.anchor) == (ANCHOR + pd.Timedelta(days=28), ANCHOR)
+    with pytest.raises(ValueError, match="before both held states"):
+        older.fit(synthetic_panels, as_of=start - pd.Timedelta(days=28))
 
 
 def test_fitted_state_is_read_only(synthetic_panels):
