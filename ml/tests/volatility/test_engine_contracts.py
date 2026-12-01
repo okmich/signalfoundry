@@ -1,0 +1,225 @@
+"""The engine's time and state contracts: closed bars only, one state-activation rule for live and walk-forward, state
+age and config checks, surprise from the emitted forecast, scoring on the forecast's own bars, closures, the strategy
+join, failure paths, read-only fits and atomic snapshots."""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, Horizon, Instrument, NextBars, PanelError,
+                                        StaleStateError, StateMismatchError, VolConfig, VolEngine, due_anchor,
+                                        hourly_panel, saved_states, schedule_grid)
+
+from .conftest import NY, synthetic_five_minute
+
+START = pd.Timestamp("2025-03-03", tz=NY)
+ANCHOR = pd.Timestamp("2025-03-31", tz=NY).tz_convert("UTC")          # a refit inside the synthetic history
+COMPARED = ["variance", "expected", "rv_star", "surprise"]
+H = pd.Timedelta(hours=1)
+
+
+def _wf(panels: dict, mode: NextBars | None = None, closures: dict | None = None) -> pd.DataFrame:
+    engine = VolEngine(VolConfig(symbols=tuple(panels)))
+    frame = engine.walk_forward(panels, START, next_bars=mode, closures=closures).forecasts.frame
+    return frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+
+
+def _last_closed(panel: pd.DataFrame, at: pd.Timestamp) -> pd.Timestamp:
+    return panel.index[panel.index <= at - H][-1]
+
+
+def test_live_equals_walk_forward_across_a_refit(synthetic_panels, tmp_path):
+    """A live loop that refits when due, saves and reloads, given full history or bars still forming, equals
+    walk-forward on every bar, including the bar that closes at the anchor (still the earlier state's)."""
+    wf = _wf(synthetic_panels)
+    config = VolConfig(symbols=tuple(synthetic_panels))
+    engine = VolEngine(config)
+    times = [pd.Timestamp("2025-03-28 15:20", tz="UTC")] + [ANCHOR + k * pd.Timedelta(minutes=30) for k in range(6)]
+    times += [pd.Timestamp("2025-04-15 08:30", tz="UTC"), pd.Timestamp("2025-05-30 21:00", tz="UTC")]
+    for at in times:
+        if (a := engine.due_anchor(at)) is not None:
+            engine = engine.fit(synthetic_panels, as_of=a)
+            engine.save(tmp_path)
+            engine = VolEngine.load(config, tmp_path)
+        forming = {s: p[p.index < at] for s, p in synthetic_panels.items()}
+        for panels in (synthetic_panels, forming):
+            live = engine.forecast(panels, at=at).frame
+            assert "realised" not in live.columns
+            assert (live["available_at"] <= at).all()
+            for s, p in synthetic_panels.items():
+                assert (live.loc[live["symbol"] == s, "bar"] == _last_closed(p, at)).all()
+            live = live.set_index(["symbol", "bar", "horizon"]).sort_index()
+            assert len(live) == 2 * 3 and live["surprise"].notna().all()
+            pd.testing.assert_frame_equal(live[COMPARED], wf.loc[live.index, COMPARED], rtol=1e-12, atol=0)
+
+
+def test_forecast_reads_only_closed_bars(synthetic_panels):
+    engine = VolEngine(VolConfig(symbols=("EURUSD",))).fit(synthetic_panels, as_of=ANCHOR)
+    at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    frame = engine.forecast(synthetic_panels, at=at).frame
+    assert (frame["bar"] == pd.Timestamp("2025-04-15 07:00", tz="UTC")).all()
+    assert (frame["available_at"] == pd.Timestamp("2025-04-15 08:00", tz="UTC")).all()
+
+
+def test_fit_reads_only_bars_closed_by_as_of(synthetic_panels):
+    """A fit inside an hour does not read the bar still forming: changing it (and everything later) changes nothing."""
+    config = VolConfig(symbols=("EURUSD",))
+    as_of = pd.Timestamp("2025-04-15 08:59", tz="UTC")
+    panel = synthetic_panels["EURUSD"]
+    moved = panel.copy()
+    moved.loc[moved.index >= as_of.floor("h"), "rv"] *= 50.0
+    base = VolEngine(config).fit({"EURUSD": panel}, as_of=as_of).state.fits["EURUSD"]
+    other = VolEngine(config).fit({"EURUSD": moved}, as_of=as_of).state.fits["EURUSD"]
+    for hz in Horizon:
+        np.testing.assert_array_equal(base.har[hz].beta, other.har[hz].beta)
+    np.testing.assert_array_equal(base.profile.slot_mean, other.profile.slot_mean)
+
+
+def test_a_state_never_forecasts_a_bar_before_its_anchor(synthetic_panels):
+    engine = VolEngine(VolConfig(symbols=("EURUSD",))).fit(synthetic_panels, as_of=ANCHOR)
+    with pytest.raises(StateMismatchError):
+        engine.forecast(synthetic_panels, at=ANCHOR - pd.Timedelta(days=1))
+    with pytest.raises(StateMismatchError):                 # the bar closing at the anchor needs the earlier state
+        engine.forecast(synthetic_panels, at=ANCHOR + pd.Timedelta(minutes=30))
+    engine.forecast(synthetic_panels, at=ANCHOR + pd.Timedelta(minutes=90))
+
+
+def test_a_state_older_than_56_days_raises(synthetic_panels):
+    engine = VolEngine(VolConfig(symbols=("EURUSD",))).fit(synthetic_panels, as_of=ANCHOR)
+    engine.forecast(synthetic_panels, at=ANCHOR + pd.Timedelta(days=55))
+    with pytest.raises(StaleStateError):
+        engine.forecast(synthetic_panels, at=ANCHOR + pd.Timedelta(days=57))
+
+
+def test_a_state_only_attaches_to_its_own_config(synthetic_panels, tmp_path):
+    config = VolConfig(symbols=("EURUSD",))
+    VolEngine(config).fit(synthetic_panels, as_of=ANCHOR).save(tmp_path)
+    masked = Instrument("EURUSD", FXPIG_INSTRUMENTS["EURUSD"].asset_class, FXPIG_INSTRUMENTS["EURUSD"].point,
+                        frozenset({(False, 3), (True, 3)}))
+    other = VolConfig(symbols=("EURUSD",), instruments={"EURUSD": masked})
+    assert masked.bars_per_day == 22 and other.digest() != config.digest()
+    with pytest.raises(StateMismatchError):
+        VolEngine.load(other, tmp_path)
+    with pytest.raises(StateMismatchError):
+        VolEngine.load(VolConfig(symbols=("EURUSD",), horizons=(Horizon.H1,)), tmp_path)
+    assert VolEngine.load(config, tmp_path).state.fits["EURUSD"].instrument == FXPIG_INSTRUMENTS["EURUSD"]
+
+
+def test_surprise_divides_by_the_forecast_actually_emitted(synthetic_panels):
+    wf = _wf(synthetic_panels).xs("h1", level="horizon")
+    for s, panel in synthetic_panels.items():
+        f = wf.loc[s]
+        rv = panel["rv"].reindex(f.index)
+        prev = f["variance"].shift(1)
+        ok = f["surprise"].notna()
+        np.testing.assert_allclose(f.loc[ok, "surprise"], rv[ok] / prev[ok], rtol=1e-12)
+        first_new = f.index[f.index >= ANCHOR][0]           # the first bar after the refit
+        assert f.index.get_loc(first_new) > 0 and ok[first_new]
+        old_state_bar = f.index[f.index.get_loc(first_new) - 1]
+        assert old_state_bar < ANCHOR
+
+
+def test_scoring_uses_the_bars_the_forecast_covers(synthetic_panels):
+    """Drop the scheduled 15:00 bar: under SCHEDULE the 14:00 one-step forecast was for 15:00, so it has no outcome and
+    16:00 has no surprise; under PANEL (the study) both refer to the next kept row."""
+    gap = pd.Timestamp("2025-04-15 15:00", tz="UTC")
+    panels = {s: (p.drop(gap) if s == "EURUSD" else p) for s, p in synthetic_panels.items()}
+    sched, panel_mode = _wf(panels), _wf(panels, NextBars.PANEL)
+    before, after = gap - H, gap + H
+    assert np.isnan(sched.loc[("EURUSD", before, "h1"), "realised"])
+    for k in range(1, 5):
+        assert np.isnan(sched.loc[("EURUSD", gap - k * H, "h4"), "realised"])
+    assert np.isnan(sched.loc[("EURUSD", after, "h1"), "surprise"])
+    assert panel_mode.loc[("EURUSD", before, "h1"), "realised"] == panels["EURUSD"].loc[after, "rv"]
+    assert np.isfinite(panel_mode.loc[("EURUSD", after, "h1"), "surprise"])
+
+
+def test_closures_leave_the_schedule():
+    inst = FXPIG_INSTRUMENTS["EURUSD"]
+    t = pd.Timestamp("2025-04-15 10:00", tz="UTC")
+    span = (t - pd.Timedelta(days=1), t + pd.Timedelta(days=2))
+    full = schedule_grid(inst, *span)
+
+    def closed(a, b):
+        return pd.DataFrame({"start": [a], "end": [b]})
+
+    day = schedule_grid(inst, *span, closures=closed(t, t + pd.Timedelta(days=1)))
+    assert len(full) - len(day) == 24 - 1 and t not in day and t + pd.Timedelta(days=1) in day
+    assert t in schedule_grid(inst, *span, closures=closed(t, t + pd.Timedelta(minutes=10)))       # 50 min open
+    assert t not in schedule_grid(inst, *span, closures=closed(t, t + pd.Timedelta(minutes=11)))   # 49 min open
+
+
+def test_closures_move_the_forecast_and_live_equals_walk_forward(synthetic_panels, tmp_path):
+    t = pd.Timestamp("2025-04-15 10:00", tz="UTC")
+    closures = {"EURUSD": pd.DataFrame({"start": [t], "end": [t + pd.Timedelta(hours=6)]})}
+    plain, shut = _wf(synthetic_panels), _wf(synthetic_panels, closures=closures)
+    origin = ("EURUSD", t - pd.Timedelta(hours=2), "h4")
+    assert shut.loc[origin, "variance"] != plain.loc[origin, "variance"]
+    engine = VolEngine(VolConfig(symbols=tuple(synthetic_panels))).fit(synthetic_panels, as_of=ANCHOR)
+    at = t - H
+    live = engine.forecast(synthetic_panels, at=at, closures=closures).frame.set_index(["symbol", "bar", "horizon"])
+    pd.testing.assert_frame_equal(live[COMPARED].sort_index(), shut.loc[live.index, COMPARED].sort_index(), rtol=1e-12,
+                                  atol=0)
+
+
+def test_features_join_as_of_by_symbol(synthetic_panels):
+    feats = VolEngine(VolConfig(symbols=tuple(synthetic_panels))).walk_forward(synthetic_panels, START) \
+        .forecasts.features()
+    assert feats.index.is_monotonic_increasing
+    at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    strategy = pd.DataFrame({"symbol": ["BTCUSDT", "EURUSD"], "signal": [1.0, -1.0]}, index=pd.DatetimeIndex([at, at]))
+    joined = pd.merge_asof(strategy, feats, left_index=True, right_index=True, by="symbol")
+    for s in ("BTCUSDT", "EURUSD"):
+        expected = feats[(feats["symbol"] == s) & (feats.index == at - pd.Timedelta(minutes=30))]["var_h1"].iloc[0]
+        assert joined.loc[joined["symbol"] == s, "var_h1"].iloc[0] == expected
+
+
+def test_data_failure_paths(synthetic_panels):
+    inst = FXPIG_INSTRUMENTS["EURUSD"]
+    five = synthetic_five_minute("2025-01-06", "2025-01-08")
+    micro = five.set_axis(five.index.as_unit("us"))
+    pd.testing.assert_frame_equal(hourly_panel(micro, inst), hourly_panel(five, inst))
+    with pytest.raises(PanelError):                          # five valid bars, no hour kept
+        hourly_panel(five.iloc[:5], inst)
+    long = synthetic_five_minute("2024-01-01", "2025-04-01", seed=3)
+    flat = long.assign(open=1.1, high=1.1, low=1.1, close=1.1)
+    flat.iloc[::997, flat.columns.get_loc("close")] = 1.1001
+    with pytest.raises(PanelError):
+        VolEngine(VolConfig(symbols=("EURUSD",))).fit({"EURUSD": hourly_panel(flat, inst)}, as_of=ANCHOR)
+    short = {s: p[p.index >= START - pd.Timedelta(days=14)] for s, p in synthetic_panels.items()}
+    with pytest.raises(PanelError):
+        VolEngine(VolConfig(symbols=tuple(short))).walk_forward(short, START, START + pd.Timedelta(days=20))
+
+
+def test_fitted_state_is_read_only(synthetic_panels):
+    state = VolEngine(VolConfig(symbols=("EURUSD",))).fit(synthetic_panels, as_of=ANCHOR).state
+    fit = state.fits["EURUSD"]
+    with pytest.raises(ValueError):
+        fit.har[Horizon.H1].beta[0] = 1.0
+    with pytest.raises(ValueError):
+        fit.profile.slot_mean[0, 0] = 1.0
+    with pytest.raises(TypeError):
+        fit.har[Horizon.H1] = fit.har[Horizon.H4]
+    with pytest.raises(TypeError):
+        state.fits["EURUSD"] = fit
+
+
+def test_snapshots_are_atomic_and_partial_ones_are_skipped(synthetic_panels, tmp_path):
+    config = VolConfig(symbols=("EURUSD",))
+    first = VolEngine(config).fit(synthetic_panels, as_of=START.tz_convert("UTC"))
+    first.save(tmp_path)
+    second = first.fit(synthetic_panels, as_of=ANCHOR)
+    second.save(tmp_path)
+    second.save(tmp_path)                                    # a re-save of the same anchor replaces it
+    partial = tmp_path / "20250428T0400Z"                    # an interrupted save of a later anchor
+    partial.mkdir()
+    (partial / "state.json").write_text("{", encoding="utf-8")
+    hidden = tmp_path / ".20250428T0400Z.abc.tmp"
+    hidden.mkdir()
+    assert [p.name for p in saved_states(tmp_path)] == ["20250303T0500Z", "20250331T0400Z"]
+    loaded = VolEngine.load(config, tmp_path)
+    assert loaded.state.anchor == ANCHOR and loaded.previous.anchor == START.tz_convert("UTC")
+    at = ANCHOR + pd.Timedelta(minutes=30)                   # forecast with the previous state after a restart
+    assert len(loaded.forecast(synthetic_panels, at=at).frame) == 3
+    assert due_anchor(at) == ANCHOR

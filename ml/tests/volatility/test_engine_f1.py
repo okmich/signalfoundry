@@ -1,5 +1,5 @@
-"""F1 and the engine: parity with the study (gate 1, PANEL mode), causality (gate 2), live = walk-forward (gate 3),
-state round trip (gate 4), config validation."""
+"""F1 and the engine: parity with the study (gate 1, PANEL mode), causality (gate 2), state round trip (gate 4),
+config validation. Live = walk-forward (gate 3) and the time and state contracts are in ``test_engine_contracts``."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from okmich_quant_ml.volatility import ForecasterKind, Horizon, NextBars, VolConfig, VolEngine, VolState, due_anchor
+from okmich_quant_ml.volatility import ForecasterKind, Horizon, NextBars, VolConfig, VolEngine, VolState
 
 from .conftest import FIXTURES, NY, needs_fixtures
 
@@ -62,19 +62,6 @@ def test_future_perturbation_leaves_the_past_unchanged(synthetic_panels):
     pd.testing.assert_frame_equal(moved.loc[past, COMPARED], base.loc[past, COMPARED], rtol=1e-12, atol=0)
 
 
-def test_live_equals_walk_forward(synthetic_panels, tmp_path):
-    wf = _wf(synthetic_panels)
-    config = VolConfig(symbols=tuple(synthetic_panels))
-    for t in pd.DatetimeIndex(["2025-03-03 06:00", "2025-04-02 14:00", "2025-05-30 21:00"], tz="UTC"):
-        live_panels = {s: p[p.index <= t] for s, p in synthetic_panels.items()}
-        engine = VolEngine(config).fit(live_panels, as_of=due_anchor(t))
-        engine.save(tmp_path)
-        engine = VolEngine.load(config, tmp_path)               # gate 4 on the way: the live path reads a saved state
-        live = engine.forecast(live_panels).frame.set_index(["symbol", "bar", "horizon"]).sort_index()
-        assert len(live) == 2 * 3
-        pd.testing.assert_frame_equal(live[COMPARED], wf.loc[live.index, COMPARED], rtol=1e-12, atol=0)
-
-
 def test_state_round_trip_is_exact(synthetic_panels, tmp_path):
     config = VolConfig(symbols=tuple(synthetic_panels))
     engine = VolEngine(config).fit(synthetic_panels, as_of=pd.Timestamp("2025-04-28", tz=NY).tz_convert("UTC"))
@@ -83,6 +70,7 @@ def test_state_round_trip_is_exact(synthetic_panels, tmp_path):
     loaded = VolState.load(path)
     for s, f in engine.state.fits.items():
         g = loaded.fits[s]
+        assert g.instrument == f.instrument
         np.testing.assert_array_equal(f.profile.slot_mean, g.profile.slot_mean)
         assert f.floor_star == g.floor_star
         for hz in Horizon:

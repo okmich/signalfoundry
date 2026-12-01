@@ -3,29 +3,42 @@
 ``fit`` learns a frozen ``VolState`` at a refit anchor; ``forecast`` reads it; ``walk_forward`` is the same calls in a
 loop over the refit grid and the only research entry point. This build stage carries F1 (HAR seasonal); the ridge
 forecasters and the books are added by later build steps of the promotion spec.
+
+Time contract (spec §4.7):
+- A bar is stamped at its open and closes an hour later. ``fit(as_of)`` reads only bars closed by ``as_of``, and
+  ``forecast(at)`` forecasts from the latest bar closed by ``at``, so a bar still forming is never read.
+- The forecast for bar t uses the state of the latest anchor at or before t, in live and in walk-forward alike. The bar
+  that closes at an anchor is still forecast by the state before it, which is why the engine holds the previous state.
+- A state older than 56 days at the decision time raises ``StaleStateError``.
+- ``surprise`` at t is RV_t over the 1-step forecast actually emitted at the previous kept bar, and only when that
+  forecast was for t (under ``NextBars.SCHEDULE`` it was for the next scheduled bar, which a gap can make another bar).
+- ``walk_forward`` also returns ``realised``, V_{t,h} over the same bars the forecast covers: the next h scheduled bars
+  (NaN when any of them is missing from the panel) or, under ``NextBars.PANEL``, the next h kept rows. Live forecasts
+  carry no outcome.
 """
 from __future__ import annotations
 
 import enum
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
 
 import numpy as np
 import pandas as pd
 
-from okmich_quant_ml.volatility.errors import PanelError, VolError
-from okmich_quant_ml.volatility.forecasters import Horizon, SymbolFit, deseasonalised, fit_symbol, forward_sum
-from okmich_quant_ml.volatility.forecasters import predict_linear
+from okmich_quant_ml.volatility.errors import PanelError, StaleStateError, StateMismatchError, VolError
+from okmich_quant_ml.volatility.forecasters import (MIN_TRAIN_WEEKS, Horizon, SymbolFit, deseasonalised, fit_symbol,
+                                                    forward_sum, predict_linear)
 from okmich_quant_ml.volatility.instruments import FXPIG_INSTRUMENTS, Instrument
-from okmich_quant_ml.volatility.schedule import (REFIT_DAYS, TRAIN_MONTHS, NextBars, ScheduledProfileSum, anchors,
+from okmich_quant_ml.volatility.schedule import (HOUR, REFIT_DAYS, TRAIN_MONTHS, NextBars, ScheduleGrid, anchors,
                                                  due_anchor, train_start)
-from okmich_quant_ml.volatility.state import VolState
+from okmich_quant_ml.volatility.state import VolState, saved_states
 
-HOUR = pd.Timedelta(hours=1)
+MAX_STATE_AGE = pd.Timedelta(days=56)
+NO_BAR = np.iinfo(np.int64).min
 FORECAST_COLUMNS = ["symbol", "bar", "horizon", "variance", "vol", "expected", "rv_star", "surprise", "model",
                     "available_at"]
 
@@ -72,15 +85,17 @@ class VolConfig:
         object.__setattr__(self, "instruments", MappingProxyType(dict(self.instruments)))
 
     def digest(self) -> str:
-        payload = {"symbols": self.symbols, "horizons": [str(h) for h in self.horizons],
+        """Hash of every setting a fitted state depends on, the instrument definitions included."""
+        payload = {"symbols": list(self.symbols), "horizons": [str(h) for h in self.horizons],
                    "forecaster": {s: {str(h): str(k) for h, k in v.items()} for s, v in self.forecaster.items()},
+                   "instruments": {s: self.instruments[s].to_record() for s in self.symbols},
                    "train_months": self.train_months, "refit_days": self.refit_days}
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
 class VolForecast:
-    """One row per symbol × bar × horizon (spec §4.5); ``realised`` (V_{t,h}) is filled where it is known."""
+    """One row per symbol × bar × horizon (spec §4.5); ``walk_forward`` adds ``realised`` (V_{t,h})."""
 
     frame: pd.DataFrame
 
@@ -88,12 +103,14 @@ class VolForecast:
         return self.frame.pivot_table(index=["symbol", "bar"], columns="horizon", values=column, observed=True)
 
     def features(self) -> pd.DataFrame:
-        """The columns a strategy joins, indexed by ``available_at`` (join as-of backward on the decision time)."""
+        """The columns a strategy joins, indexed by ``available_at`` and sorted by it across symbols, ready for
+        ``pd.merge_asof(..., left_index=True, right_index=True, by="symbol")`` (backward)."""
         wide = self.frame.pivot_table(index=["symbol", "available_at"], columns="horizon", values="variance",
                                       observed=True)
         wide.columns = [f"var_{c}" for c in wide.columns]
         extra = self.frame.drop_duplicates(["symbol", "available_at"]).set_index(["symbol", "available_at"])
-        return wide.join(extra[["expected", "rv_star", "surprise"]]).reset_index().set_index("available_at")
+        out = wide.join(extra[["expected", "rv_star", "surprise"]]).reset_index()
+        return out.sort_values(["available_at", "symbol"], kind="stable").set_index("available_at")
 
 
 @dataclass(frozen=True)
@@ -102,116 +119,224 @@ class WalkForward:
     states: tuple[VolState, ...]
 
 
-def _rows(panel: pd.DataFrame, inst: Instrument, fit: SymbolFit, p0: int, p1: int, horizons: tuple[Horizon, ...],
-          next_bars: NextBars) -> pd.DataFrame:
-    """Forecasts for panel rows [p0, p1) from one refit's ``fit``."""
-    if p0 >= p1:
-        return pd.DataFrame(columns=FORECAST_COLUMNS)
+@dataclass(frozen=True)
+class _Block:
+    """Forecasts for the contiguous panel rows ``positions`` from one fit."""
+
+    positions: np.ndarray
+    bars: pd.DatetimeIndex
+    variance: dict[Horizon, np.ndarray]
+    realised: dict[Horizon, np.ndarray]
+    expected: np.ndarray
+    rv_star: np.ndarray
+    rv: np.ndarray
+    target: np.ndarray               # the bar each 1-step forecast is for (UTC ns; NO_BAR when unknown)
+
+
+def _block(panel: pd.DataFrame, inst: Instrument, fit: SymbolFit, p0: int, p1: int, horizons: tuple[Horizon, ...],
+           mode: NextBars, grid: ScheduleGrid | None, with_realised: bool) -> _Block:
+    """Forecasts for panel rows [p0, p1) from ``fit``; the HAR inputs read the week of rows before p0."""
     week = inst.bars_per_week
     h_max = max(h.bars(inst) for h in horizons)
     lo = max(0, p0 - week - 1)
     hi = min(len(panel), p1 + h_max + 1)
     x, s, rv_star = deseasonalised(panel, fit, lo, hi, inst)
-    xa = x.to_numpy()
-    idx = panel.index[lo:hi]
+    idx = panel.index[lo:hi].as_unit("ns")
     rv = panel["rv"].to_numpy(dtype=np.float64)[lo:hi]
     rows = np.arange(p0 - lo, p1 - lo)
-    prev = rows - 1
-    sched = None
-    if next_bars is NextBars.SCHEDULE:
-        sched = ScheduledProfileSum(inst, fit.profile.expected, idx[max(prev[0], 0)], idx[rows[-1]])
-    s_series = pd.Series(s, index=idx)
-    frames = []
-    surprise = np.full(len(rows), np.nan)
+    bars = idx[rows]
+    xa = x[rows]
+    if mode is NextBars.SCHEDULE:
+        s_grid = fit.profile.expected(grid.clock)
+        rv_grid = None
+        if with_realised:
+            rv_all = pd.Series(panel["rv"].to_numpy(dtype=np.float64), index=panel.index.as_unit("ns"))
+            rv_grid = rv_all.reindex(grid.grid).to_numpy()
+        target = grid.next_bar(bars)
+    else:
+        s_series, rv_series = pd.Series(s, index=idx), pd.Series(rv, index=idx)
+        nxt = rows + 1
+        target = np.where(nxt < len(idx), idx.asi8[np.minimum(nxt, len(idx) - 1)], NO_BAR)
+    variance, realised = {}, {}
     for hz in horizons:
         h = hz.bars(inst)
-        if next_bars is NextBars.PANEL:
-            big = forward_sum(s_series, h).to_numpy()
-            big_rows = big[rows]
-            big_prev = np.where(prev >= 0, big[np.maximum(prev, 0)], np.nan)
+        if mode is NextBars.SCHEDULE:
+            big = grid.sum_next(s_grid, bars, h)
+            if with_realised:
+                realised[hz] = grid.sum_next(rv_grid, bars, h)
         else:
-            big_rows = sched.sum_next(idx[rows], h)
-            big_prev = np.where(prev >= 0, sched.sum_next(idx[np.maximum(prev, 0)], h), np.nan)
+            big = forward_sum(s_series, h).to_numpy()[rows]
+            if with_realised:
+                realised[hz] = forward_sum(rv_series, h).to_numpy()[rows]
         hf = fit.har[hz]
-        pred = big_rows * np.exp(predict_linear(hf.beta, xa[rows])) * hf.smear
-        if hz is Horizon.H1:
-            f_prev = big_prev * np.exp(predict_linear(hf.beta, xa[np.maximum(prev, 0)])) * hf.smear
-            surprise = np.where(prev >= 0, rv[rows] / f_prev, np.nan)
-        realised = forward_sum(pd.Series(rv, index=idx), h).to_numpy()[rows]
-        frames.append(pd.DataFrame({"symbol": fit.symbol, "bar": idx[rows], "horizon": str(hz), "variance": pred,
-                                    "realised": realised}))
-    out = pd.concat(frames, ignore_index=True)
-    out["vol"] = np.sqrt(out["variance"])
-    per_bar = pd.DataFrame({"bar": idx[rows], "expected": s[rows], "rv_star": rv_star[rows], "surprise": surprise})
-    out = out.merge(per_bar, on="bar", how="left")
-    out["model"] = str(ForecasterKind.HAR_SEASONAL)
-    out["available_at"] = out["bar"] + HOUR
-    return out[FORECAST_COLUMNS + ["realised"]]
+        variance[hz] = big * np.exp(predict_linear(hf.beta, xa)) * hf.smear
+    return _Block(np.arange(p0, p1), bars, variance, realised, s[rows], rv_star[rows], rv[rows], target)
+
+
+def _assemble(symbol: str, blocks: list[_Block], horizons: tuple[Horizon, ...], lead: int,
+              with_realised: bool) -> pd.DataFrame:
+    """The long frame of ``blocks`` (ascending, contiguous panel rows) without their first ``lead`` rows, with
+    ``surprise`` from the 1-step forecast emitted at the previous row when it was for this bar."""
+    pos = np.concatenate([b.positions for b in blocks])
+    bars = pd.DatetimeIndex(np.concatenate([b.bars.asi8 for b in blocks])).tz_localize("UTC")
+    rv = np.concatenate([b.rv for b in blocks])
+    surprise = np.full(len(pos), np.nan)
+    if Horizon.H1 in horizons:
+        h1 = np.concatenate([b.variance[Horizon.H1] for b in blocks])
+        target = np.concatenate([b.target for b in blocks])
+        k = np.arange(1, len(pos))
+        ok = (pos[k - 1] == pos[k] - 1) & (target[k - 1] == bars.asi8[k])
+        surprise[k[ok]] = rv[k[ok]] / h1[k[ok] - 1]
+    n, k_h = len(pos) - lead, len(horizons)
+    variance = np.concatenate([np.concatenate([b.variance[hz] for b in blocks])[lead:] for hz in horizons])
+    bar = np.tile(bars.asi8[lead:], k_h)
+    columns = {"symbol": np.full(n * k_h, symbol, dtype=object),
+               "bar": pd.DatetimeIndex(bar).tz_localize("UTC"),
+               "horizon": np.repeat(np.array([str(hz) for hz in horizons], dtype=object), n),
+               "variance": variance, "vol": np.sqrt(variance),
+               "expected": np.tile(np.concatenate([b.expected for b in blocks])[lead:], k_h),
+               "rv_star": np.tile(np.concatenate([b.rv_star for b in blocks])[lead:], k_h),
+               "surprise": np.tile(surprise[lead:], k_h),
+               "model": np.full(n * k_h, str(ForecasterKind.HAR_SEASONAL), dtype=object),
+               "available_at": pd.DatetimeIndex(bar + HOUR.value).tz_localize("UTC")}
+    if with_realised:
+        columns["realised"] = np.concatenate([np.concatenate([b.realised[hz] for b in blocks])[lead:]
+                                              for hz in horizons])
+    return pd.DataFrame(columns)
 
 
 class VolEngine:
-    def __init__(self, config: VolConfig, state: VolState | None = None):
+    """Holds the live state and the one before it (the bar closing at an anchor is still the earlier state's)."""
+
+    def __init__(self, config: VolConfig, state: VolState | None = None, previous: VolState | None = None):
+        if previous is not None and (state is None or previous.anchor >= state.anchor):
+            raise ValueError("previous must be a state anchored before state")
+        for st in (state, previous):
+            if st is not None:
+                _check_attachable(config, st)
         self.config = config
         self.state = state
+        self.previous = previous
 
     # -- refit ----------------------------------------------------------------------------------------------------
-    def _fit_at(self, panels: dict[str, pd.DataFrame], anchor: pd.Timestamp, refit_index: int) -> VolState:
+    def _fit_at(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, refit_index: int) -> VolState:
+        cfg = self.config
         fits = {}
-        for s in self.config.symbols:
+        for s in cfg.symbols:
             if s not in panels:
                 raise PanelError(f"no panel for {s}")
-            cfg = self.config
             f = fit_symbol(panels[s], cfg.instruments[s], anchor, cfg.horizons, cfg.train_months)
             if f is not None:
                 fits[s] = f
-        return VolState(anchor, train_start(anchor, self.config.train_months), refit_index, self.config.digest(), fits)
+        return VolState(anchor, train_start(anchor, cfg.train_months), refit_index, cfg.digest(), fits)
 
-    def fit(self, panels: dict[str, pd.DataFrame], as_of: pd.Timestamp) -> "VolEngine":
-        """A new engine holding the state fitted on the ``train_months`` before ``as_of`` (use a grid anchor, see
-        ``due_anchor``). Rows at or after ``as_of`` are never read."""
-        index = 0 if self.state is None else self.state.refit_index + 1
-        return VolEngine(self.config, self._fit_at(panels, as_of, index))
+    def fit(self, panels: Mapping[str, pd.DataFrame], as_of: pd.Timestamp) -> "VolEngine":
+        """A new engine holding the state fitted on the bars closed by ``as_of`` in the ``train_months`` before it (use
+        a grid anchor, see ``due_anchor``), with the held state kept as the previous one."""
+        if self.state is None:
+            return VolEngine(self.config, self._fit_at(panels, as_of, 0))
+        new = self._fit_at(panels, as_of, self.state.refit_index + 1)
+        if self.state.anchor < as_of:
+            return VolEngine(self.config, new, self.state)
+        previous = self.previous if self.previous is not None and self.previous.anchor < as_of else None
+        return VolEngine(self.config, new, previous)
 
     def due_anchor(self, now: pd.Timestamp) -> pd.Timestamp | None:
         """The grid anchor a refit is owed for, or None when the held state is already at it."""
         a = due_anchor(now, self.config.refit_days)
         return None if self.state is not None and self.state.anchor >= a else a
 
+    def _active(self, bar: pd.Timestamp) -> VolState | None:
+        """The held state live for ``bar``: the latest anchored at or before it."""
+        for st in (self.state, self.previous):
+            if st is not None and st.anchor <= bar:
+                return st
+        return None
+
     # -- forecasts ------------------------------------------------------------------------------------------------
-    def forecast(self, panels: dict[str, pd.DataFrame], at: pd.Timestamp | None = None) -> VolForecast:
-        """Forecasts made with the latest closed bar at or before ``at`` (default: the last bar), from the held state,
-        on the trading schedule."""
+    def forecast(self, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp | None = None,
+                 closures: Mapping[str, pd.DataFrame] | None = None) -> VolForecast:
+        """Forecasts from the latest bar closed by ``at`` for every configured symbol, on the trading schedule less
+        ``closures`` (per symbol, [start, end) windows). ``at=None`` takes every panel row as closed."""
         if self.state is None:
             raise VolError("fit or load a state first")
+        closures = closures or {}
         frames = []
-        for s, fit in self.state.fits.items():
-            panel = panels[s]
-            p = len(panel) if at is None else int(panel.index.searchsorted(at, side="right"))
-            if p == 0 or panel.index[p - 1] < self.state.anchor - pd.Timedelta(days=7):
-                continue
-            frames.append(_rows(panel, self.config.instruments[s], fit, p - 1, p, self.config.horizons,
-                                NextBars.SCHEDULE))
-        return VolForecast(pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=FORECAST_COLUMNS))
+        for s in self.config.symbols:
+            if s not in panels:
+                raise PanelError(f"no panel for {s}")
+            panel, inst = panels[s], self.config.instruments[s]
+            idx = panel.index
+            p = len(idx) if at is None else int(idx.searchsorted(at - HOUR, side="right"))
+            if p == 0:
+                raise PanelError(f"{s}: no bar closed by {at}")
+            bar = idx[p - 1]
+            decision = bar + HOUR if at is None else at
+            state = self._active(bar)
+            if state is None:
+                raise StateMismatchError(f"{s}: no held state was live for the bar at {bar}; the held anchors are "
+                                         f"{[str(st.anchor) for st in (self.state, self.previous) if st is not None]}")
+            if decision - state.anchor > MAX_STATE_AGE:
+                raise StaleStateError(f"the state anchored at {state.anchor} is {decision - state.anchor} old at "
+                                      f"{decision} (limit {MAX_STATE_AGE.days} days)")
+            fit = state.fits.get(s)
+            if fit is None:
+                raise PanelError(f"{s}: the state anchored at {state.anchor} holds no fit (under 4 weeks of bars)")
+            grid = ScheduleGrid(inst, idx[max(p - 2, 0)], bar, closures.get(s))
+            blocks, lead, q0 = [], 0, p - 1
+            if p >= 2:
+                prev_state = self._active(idx[p - 2])
+                prev_fit = None if prev_state is None else prev_state.fits.get(s)
+                if prev_fit is fit:
+                    q0, lead = p - 2, 1
+                elif prev_fit is not None:
+                    blocks.append(_block(panel, inst, prev_fit, p - 2, p - 1, self.config.horizons,
+                                         NextBars.SCHEDULE, grid, False))
+                    lead = 1
+            blocks.append(_block(panel, inst, fit, q0, p, self.config.horizons, NextBars.SCHEDULE, grid, False))
+            frames.append(_assemble(s, blocks, self.config.horizons, lead, False))
+        return VolForecast(pd.concat(frames, ignore_index=True))
 
-    def walk_forward(self, panels: dict[str, pd.DataFrame], start: pd.Timestamp, end: pd.Timestamp | None = None,
-                     next_bars: NextBars | None = None) -> WalkForward:
-        """Refit on the grid, forecast only out of sample: every origin in [start, end] uses the state of the latest
-        anchor at or before it. ``next_bars`` defaults to the config's; ``NextBars.PANEL`` is the study's convention."""
+    def walk_forward(self, panels: Mapping[str, pd.DataFrame], start: pd.Timestamp, end: pd.Timestamp | None = None,
+                     next_bars: NextBars | None = None,
+                     closures: Mapping[str, pd.DataFrame] | None = None) -> WalkForward:
+        """Refit on the grid and forecast only out of sample: every origin in [start, end] uses the state of the latest
+        anchor at or before it. ``next_bars`` defaults to the config's; ``NextBars.PANEL`` is the study's convention
+        (``closures`` apply to ``NextBars.SCHEDULE`` only)."""
         mode = self.config.next_bars if next_bars is None else next_bars
+        missing = [s for s in self.config.symbols if s not in panels]
+        if missing:
+            raise PanelError(f"no panel for {missing}")
+        closures = closures or {}
         last = max(panels[s].index[-1] for s in self.config.symbols)
         end = last if end is None else min(end, last)
         marks = anchors(start, end, self.config.refit_days)
-        states, frames = [], []
-        for k, (a, b) in enumerate(zip(marks[:-1], marks[1:])):
-            state = self._fit_at(panels, a, k)
-            states.append(state)
-            for s, fit in state.fits.items():
-                idx = panels[s].index
+        windows = list(zip(marks[:-1], marks[1:]))
+        states = tuple(self._fit_at(panels, a, k) for k, (a, _) in enumerate(windows))
+        frames = []
+        for s in self.config.symbols:
+            panel, inst = panels[s], self.config.instruments[s]
+            idx = panel.index
+            grid = None
+            if mode is NextBars.SCHEDULE:
+                first = int(idx.searchsorted(max(marks[0], start)))
+                grid = ScheduleGrid(inst, idx[max(first - 1, 0)], end, closures.get(s))
+            blocks, lead = [], 0
+            for state, (a, b) in zip(states, windows):
+                fit = state.fits.get(s)
                 p0 = max(int(idx.searchsorted(a)), int(idx.searchsorted(start)))
                 p1 = min(int(idx.searchsorted(b)), int(idx.searchsorted(end, side="right")))
-                frames.append(_rows(panels[s], self.config.instruments[s], fit, p0, p1, self.config.horizons, mode))
-        frame = pd.concat([f for f in frames if len(f)], ignore_index=True)
-        return WalkForward(VolForecast(frame), tuple(states))
+                if fit is None or p0 >= p1:
+                    continue
+                if not blocks and p0 > 0 and idx[p0 - 1] >= a:   # the bar before the first origin: its 1-step forecast
+                    p0, lead = p0 - 1, 1
+                blocks.append(_block(panel, inst, fit, p0, p1, self.config.horizons, mode, grid, True))
+            if blocks:
+                frames.append(_assemble(s, blocks, self.config.horizons, lead, True))
+        if not frames:
+            raise PanelError(f"no symbol has {MIN_TRAIN_WEEKS} weeks of training bars before an anchor in "
+                             f"[{start}, {end}]")
+        return WalkForward(VolForecast(pd.concat(frames, ignore_index=True)), states)
 
     # -- persistence ----------------------------------------------------------------------------------------------
     def save(self, directory: Path) -> Path:
@@ -221,8 +346,24 @@ class VolEngine:
 
     @classmethod
     def load(cls, config: VolConfig, directory: Path) -> "VolEngine":
-        """The engine with the latest state saved under ``directory`` (one subfolder per anchor)."""
-        subdirs = sorted(p for p in Path(directory).iterdir() if p.is_dir())
-        if not subdirs:
+        """The engine with the latest complete snapshot under ``directory`` and, when it was fitted under the same
+        config, the one before it. Raises ``StateMismatchError`` when the latest does not belong to ``config``."""
+        paths = saved_states(directory)
+        if not paths:
             raise VolError(f"no saved state under {directory}")
-        return cls(config, VolState.load(subdirs[-1]))
+        state = VolState.load(paths[-1])
+        previous = VolState.load(paths[-2]) if len(paths) > 1 else None
+        if previous is not None and previous.config_hash != state.config_hash:
+            previous = None
+        return cls(config, state, previous)
+
+
+def _check_attachable(config: VolConfig, state: VolState) -> None:
+    digest = config.digest()
+    if state.config_hash != digest:
+        raise StateMismatchError(f"the state anchored at {state.anchor} was fitted under config {state.config_hash}, "
+                                 f"this config is {digest} (symbols, horizons, forecasters, instruments, window)")
+    for s, f in state.fits.items():
+        if config.instruments.get(s) != f.instrument:
+            raise StateMismatchError(f"{s}: the state was fitted for {f.instrument}, the config has "
+                                     f"{config.instruments.get(s)}")

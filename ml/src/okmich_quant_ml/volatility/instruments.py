@@ -60,6 +60,17 @@ class Instrument:
     def bars_per_week(self) -> int:
         return self.bars_per_day * self.days_per_week
 
+    def to_record(self) -> dict:
+        """A JSON-ready record of every field (the config digest and the saved state hold it)."""
+        return {"name": self.name, "asset_class": str(self.asset_class), "point": self.point,
+                "masked_slots": sorted([bool(d), int(h)] for d, h in self.masked_slots),
+                "closed_days": sorted(self.closed_days)}
+
+    @classmethod
+    def from_record(cls, record: dict) -> "Instrument":
+        return cls(record["name"], AssetClass(record["asset_class"]), float(record["point"]),
+                   frozenset((bool(d), int(h)) for d, h in record["masked_slots"]), frozenset(record["closed_days"]))
+
 
 def _registry() -> dict[str, Instrument]:
     fx5, fx3, idx = 1e-5, 1e-3, 0.01

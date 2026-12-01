@@ -5,9 +5,14 @@ forecasts match the study's. A refit trains on the 12 months before its anchor.
 
 Next bars (spec §2.6): every input about "the next h bars" (the profile sum S_{t,h} and the calendar inputs) uses the
 instrument's trading schedule under ``NextBars.SCHEDULE``: every hour except the roll hour and masked slots, Sunday
-18:00 → Friday 17:00 New York on non-crypto, every hour on crypto. That is known at the decision time. The study used
-the next kept rows of the panel, which also skip unscheduled thin, dropped or holiday-closed hours;
-``NextBars.PANEL`` reproduces it for parity with the study and is accepted by ``walk_forward`` only.
+18:00 → Friday 17:00 New York on non-crypto, every hour on crypto, less the venue closures the caller passes. That is
+known at the decision time. The study used the next kept rows of the panel, which also skip thin, dropped or
+holiday-closed hours; ``NextBars.PANEL`` reproduces it for parity with the study and is accepted by ``walk_forward``
+only.
+
+Closures are the caller's: venue holidays and early closes, as [start, end) windows (columns ``start`` and ``end``,
+timezone-aware). An hour leaves the schedule when fewer than 50 of its minutes are open (it could not reach the 10
+five-minute bars the panel keeps an hour with).
 """
 from __future__ import annotations
 
@@ -16,13 +21,17 @@ import enum
 import numpy as np
 import pandas as pd
 
+from okmich_quant_ml.volatility.errors import ClockError
 from okmich_quant_ml.volatility.instruments import Instrument
-from okmich_quant_ml.volatility.panel import DAY_SHIFT, NY, clock_fields, kept_mask
+from okmich_quant_ml.volatility.panel import DAY_SHIFT, FIVE_MIN, MIN_SUB, NY, clock_arrays, kept_mask
 
 ANCHOR_ORIGIN = pd.Timestamp("2025-03-03 00:00", tz=NY)
 REFIT_DAYS = 28
 TRAIN_MONTHS = 12
 HOUR = pd.Timedelta(hours=1)
+MIN_OPEN = MIN_SUB * FIVE_MIN                      # an hour needs 50 open minutes to be scheduled
+LOOKAHEAD = pd.Timedelta(days=14)                 # scheduled bars kept past the last origin (horizons + closures)
+LOOKBACK = pd.Timedelta(days=7)                   # and before the first, so each summed bar's gap to the last is known
 
 
 class NextBars(enum.StrEnum):
@@ -53,28 +62,77 @@ def train_start(anchor: pd.Timestamp, months: int = TRAIN_MONTHS) -> pd.Timestam
     return anchor - pd.DateOffset(months=months)
 
 
-def schedule_grid(instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
+def closure_windows(closures: pd.DataFrame | None) -> np.ndarray:
+    """The [start, end) closure windows as UTC nanoseconds, shape (n, 2)."""
+    if closures is None or len(closures) == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    missing = [c for c in ("start", "end") if c not in closures.columns]
+    if missing:
+        raise ValueError(f"closure windows lack {missing}")
+    start, end = pd.DatetimeIndex(closures["start"]), pd.DatetimeIndex(closures["end"])
+    if start.tz is None or end.tz is None:
+        raise ClockError("closure windows must be timezone-aware")
+    out = np.c_[start.tz_convert("UTC").as_unit("ns").asi8, end.tz_convert("UTC").as_unit("ns").asi8]
+    if (out[:, 1] <= out[:, 0]).any():
+        raise ValueError("every closure window must end after it starts")
+    return out
+
+
+def _open_time(hours: pd.DatetimeIndex, windows: np.ndarray) -> np.ndarray:
+    """Nanoseconds of each hour [t, t + 1 h) outside the closure windows."""
+    t0 = hours.as_unit("ns").asi8
+    t1 = t0 + HOUR.value
+    closed = np.zeros(len(hours), dtype=np.int64)
+    if len(hours):
+        for w0, w1 in windows[(windows[:, 1] > t0[0]) & (windows[:, 0] < t1[-1])]:
+            closed += np.clip(np.minimum(t1, w1) - np.maximum(t0, w0), 0, None)
+    return HOUR.value - np.minimum(closed, HOUR.value)
+
+
+def schedule_grid(instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp,
+                  closures: pd.DataFrame | None = None) -> pd.DatetimeIndex:
     """The instrument's scheduled hourly bars (bar opens, UTC) in [start, end]: kept slots on trading days (Monday to
-    Friday trading days on non-crypto). Venue holiday closures are not modelled yet (see the promotion spec §2.6)."""
+    Friday trading days on non-crypto), less the hours ``closures`` leave with under 50 open minutes."""
     hours = pd.date_range(start.tz_convert("UTC").ceil("h"), end.tz_convert("UTC"), freq="h")
     keep = kept_mask(hours, instrument)
     day = (hours.tz_convert(NY).tz_localize(None) + DAY_SHIFT).normalize()
     if not instrument.is_crypto:
         keep &= day.dayofweek < 5
+    windows = closure_windows(closures)
+    if len(windows):
+        keep &= _open_time(hours, windows) >= MIN_OPEN.value
     return hours[keep]
 
 
-class ScheduledProfileSum:
-    """S_{t,h} over the next h scheduled bars, for any origin t in the grid's span."""
+class ScheduleGrid:
+    """The scheduled bars from a week before ``start`` to two weeks past ``end``, with their clock fields.
 
-    def __init__(self, instrument: Instrument, expected, start: pd.Timestamp, end: pd.Timestamp):
-        grid = schedule_grid(instrument, start, end + pd.Timedelta(days=14))
-        self.grid = grid
-        self.cum = np.r_[0.0, np.cumsum(expected(clock_fields(grid)))]
+    Sums over "the next h scheduled bars" add the h values directly, so a sum does not depend on how long the grid is:
+    a live call over a few days and a walk-forward over months give the same numbers.
+    """
 
-    def sum_next(self, origins: pd.DatetimeIndex, h: int) -> np.ndarray:
-        p = self.grid.searchsorted(origins, side="right")
+    def __init__(self, instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp,
+                 closures: pd.DataFrame | None = None):
+        self.grid = schedule_grid(instrument, start - LOOKBACK, end + LOOKAHEAD, closures)
+        self.clock = clock_arrays(self.grid)
+
+    def _next(self, origins: pd.DatetimeIndex) -> np.ndarray:
+        return self.grid.searchsorted(origins, side="right")
+
+    def next_bar(self, origins: pd.DatetimeIndex) -> np.ndarray:
+        """The scheduled bar after each origin, as UTC nanoseconds (the minimum int64 where the grid ends first)."""
+        p = self._next(origins)
+        out = np.full(len(origins), np.iinfo(np.int64).min)
+        ok = p < len(self.grid)
+        out[ok] = self.grid.asi8[p[ok]]
+        return out
+
+    def sum_next(self, values: np.ndarray, origins: pd.DatetimeIndex, h: int) -> np.ndarray:
+        """Σ values over the next h scheduled bars after each origin (values aligned to ``grid``); NaN where the grid
+        ends first or a value is NaN."""
+        p = self._next(origins)
         out = np.full(len(origins), np.nan)
         ok = p + h <= len(self.grid)
-        out[ok] = self.cum[p[ok] + h] - self.cum[p[ok]]
+        if ok.any():
+            out[ok] = values[p[ok, None] + np.arange(h)].sum(axis=1)
         return out

@@ -27,7 +27,12 @@ class PoolError(VolError):
 
 
 class StaleStateError(VolError):
-    """The last refit is older than the hard limit."""
+    """The state a forecast would use is older than the hard limit (56 days)."""
+
+
+class StateMismatchError(VolError):
+    """A state that does not belong to the request: fitted under another config or instrument definition, or anchored
+    after the bar to forecast (no state the engine holds was live for that bar)."""
 
 
 class StateVersionError(VolError):

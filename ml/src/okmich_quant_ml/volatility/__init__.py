@@ -14,19 +14,20 @@ from okmich_quant_ml.volatility.calendar import (MAJOR_EVENTS, MONTHLY_EVENTS, R
                                                  coverage_end, load_calendar)
 from okmich_quant_ml.volatility.engine import ForecasterKind, VolConfig, VolEngine, VolForecast, WalkForward
 from okmich_quant_ml.volatility.errors import (CalendarCoverageError, ClockError, PanelError, PoolError,
-                                               StaleStateError, StateVersionError, VolError)
+                                               StaleStateError, StateMismatchError, StateVersionError, VolError)
 from okmich_quant_ml.volatility.forecasters import Horizon, SymbolFit, fit_symbol
 from okmich_quant_ml.volatility.instruments import (FXPIG_BASKET, FXPIG_INSTRUMENTS, FXPIG_POOL, AssetClass,
                                                     Instrument, instrument)
 from okmich_quant_ml.volatility.panel import hourly_panel, hourly_panels
 from okmich_quant_ml.volatility.profile import SeasonalProfile
 from okmich_quant_ml.volatility.schedule import NextBars, anchors, due_anchor, schedule_grid
-from okmich_quant_ml.volatility.state import VolState
+from okmich_quant_ml.volatility.state import VolState, saved_states
 
 __all__ = [
     "AssetClass", "CalendarCoverageError", "ClockError", "FXPIG_BASKET", "FXPIG_INSTRUMENTS", "FXPIG_POOL",
     "ForecasterKind", "Horizon", "Instrument", "MAJOR_EVENTS", "MONTHLY_EVENTS", "NextBars", "PanelError", "PoolError",
-    "ReleaseEvent", "SeasonalProfile", "StaleStateError", "StateVersionError", "SymbolFit", "VolConfig", "VolEngine",
-    "VolError", "VolForecast", "VolState", "WalkForward", "anchors", "check_coverage", "coverage_end", "due_anchor",
-    "fit_symbol", "hourly_panel", "hourly_panels", "instrument", "load_calendar", "schedule_grid",
+    "ReleaseEvent", "SeasonalProfile", "StaleStateError", "StateMismatchError", "StateVersionError", "SymbolFit",
+    "VolConfig", "VolEngine", "VolError", "VolForecast", "VolState", "WalkForward", "anchors", "check_coverage",
+    "coverage_end", "due_anchor", "fit_symbol", "hourly_panel", "hourly_panels", "instrument", "load_calendar",
+    "saved_states", "schedule_grid",
 ]

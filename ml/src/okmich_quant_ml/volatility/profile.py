@@ -20,11 +20,29 @@ MIN_WEEK_OPEN = 10
 PROFILE_COLUMNS = ("rv", "dst", "ny_hour", "weekday", "week_open")
 
 
+def frozen_array(values) -> np.ndarray:
+    """A read-only float64 copy: a fitted value cannot change after the fit."""
+    out = np.array(values, dtype=np.float64, copy=True)
+    out.flags.writeable = False
+    return out
+
+
 @dataclass(frozen=True)
 class SeasonalProfile:
     slot_mean: np.ndarray            # (2, 24): [dst, ny_hour]
     weekday_factor: np.ndarray       # (7,)
     week_open_factor: float
+
+    def __post_init__(self) -> None:
+        slot, weekday = frozen_array(self.slot_mean), frozen_array(self.weekday_factor)
+        if slot.shape != (2, 24) or weekday.shape != (7,):
+            raise ValueError("a profile is slot_mean (2, 24) and weekday_factor (7,)")
+        scales = np.r_[slot.ravel(), weekday, self.week_open_factor]
+        if not (np.isfinite(scales).all() and (scales > 0).all()):
+            raise PanelError("the seasonal profile has a non-positive or non-finite scale (flat or empty hours)")
+        object.__setattr__(self, "slot_mean", slot)
+        object.__setattr__(self, "weekday_factor", weekday)
+        object.__setattr__(self, "week_open_factor", float(self.week_open_factor))
 
     @classmethod
     def fit(cls, train: pd.DataFrame, clip_q: float = CLIP_Q, min_count: int = MIN_SLOT) -> "SeasonalProfile":
@@ -62,11 +80,11 @@ class SeasonalProfile:
             week_open_factor = 1.0
         return cls(slot, weekday_factor, week_open_factor)
 
-    def expected(self, frame: pd.DataFrame) -> np.ndarray:
-        """S_t for each row of ``frame`` (needs dst, ny_hour, weekday, week_open)."""
-        dst = frame["dst"].to_numpy().astype(int)
-        s = self.slot_mean[dst, frame["ny_hour"].to_numpy()] * self.weekday_factor[frame["weekday"].to_numpy()]
-        return np.where(frame["week_open"].to_numpy(dtype=bool), s * self.week_open_factor, s)
+    def expected(self, clock) -> np.ndarray:
+        """S_t for each row of ``clock``, a frame or a mapping of arrays with dst, ny_hour, weekday and week_open."""
+        dst = np.asarray(clock["dst"]).astype(int)
+        s = self.slot_mean[dst, np.asarray(clock["ny_hour"])] * self.weekday_factor[np.asarray(clock["weekday"])]
+        return np.where(np.asarray(clock["week_open"], dtype=bool), s * self.week_open_factor, s)
 
     def to_arrays(self, prefix: str = "") -> dict[str, np.ndarray]:
         return {f"{prefix}slot_mean": self.slot_mean, f"{prefix}weekday_factor": self.weekday_factor,

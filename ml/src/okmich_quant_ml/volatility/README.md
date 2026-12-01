@@ -22,7 +22,7 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
 | refit grid, training window, next-bar convention | `schedule.py` | built |
 | F1 HAR seasonal | `forecasters.py` | built, equals the study to ≤ 1e-12 on all 25 symbols |
 | state (`state.json` + `arrays.npz`, no pickle) | `state.py` | built |
-| engine: `fit`, `forecast`, `walk_forward`, `save`, `load` | `engine.py` | built for F1 |
+| engine: `fit`, `forecast`, `walk_forward`, `save`, `load` | `engine.py` | built for F1 (live, 25 symbols: ~70 ms) |
 | B3 inputs, ridge F2 (pooled) and F3 (own symbol) | — | next |
 | books V1–V3, monitors, fallback | — | after |
 
@@ -40,27 +40,47 @@ wf = engine.walk_forward(panels, start=pd.Timestamp("2025-03-03", tz="America/Ne
 features = wf.forecasts.features()                           # indexed by available_at: join as-of (backward)
 ```
 
-Live (refit at the due grid anchor, forecast each closed bar from the saved state):
+Live (refit at the due grid anchor, forecast the latest closed bar from the saved state):
 
 ```python
-engine = VolEngine.load(config, state_dir)
+engine = VolEngine.load(config, state_dir)                   # the latest snapshot and the one before it
 if (anchor := engine.due_anchor(now)) is not None:
-    engine = engine.fit(panels, as_of=anchor)
+    engine = engine.fit(panels, as_of=anchor)                # keeps the held state as the previous one
     engine.save(state_dir)
-forecast = engine.forecast(panels)
+forecast = engine.forecast(panels, at=now, closures=closures)
 ```
+
+`closures` maps a symbol to its venue's closure windows (columns `start`, `end`, timezone-aware): holidays and early
+closes, which the caller knows in advance. A first live start fits the anchor before the due one as well, because the
+bar that closes at an anchor is forecast by the earlier state.
 
 ## Conventions
 
-- A bar is stamped at its open in UTC; a forecast made with bar t's data has `available_at` = t + 1 h.
-- `variance` is the sum of squared hourly log returns expected over the horizon (not annualised).
-- Refits: every 28 days at Monday 00:00 New York on the grid 2025-03-03 + 28k days, on the 12 months before the anchor.
-- Next bars: live and research use the instrument's trading schedule (`NextBars.SCHEDULE`). `NextBars.PANEL` reproduces
-  the study's convention (the next kept rows) and is for parity checks in `walk_forward` only. Venue holiday closures
-  are not in the schedule yet, so the bar before such a closure is forecast as a normal scheduled hour.
+- **Bars and time.** A bar is stamped at its open in UTC and closes an hour later. `fit(as_of)` reads only bars closed
+  by `as_of`; `forecast(at)` forecasts from the latest bar closed by `at` (`at=None` takes every panel row as closed).
+  A forecast made with bar t has `available_at` = t + 1 h. `features()` is sorted by `available_at` across symbols for
+  `pd.merge_asof(..., by="symbol")`.
+- **Units.** `variance` is the sum of squared hourly log returns expected over the horizon (not annualised).
+- **Refits.** Every 28 days at Monday 00:00 New York on the grid 2025-03-03 + 28k days, on the 12 months before the
+  anchor.
+- **Which state.** The forecast for bar t uses the state of the latest anchor at or before t, in live and walk-forward
+  alike. The engine holds the live state and the one before it. A state anchored after the bar raises
+  `StateMismatchError`, and so does one fitted under another config or instrument definition (the config digest covers
+  the instruments). A state older than 56 days at the decision time raises `StaleStateError`.
+- **Next bars.** Live and research use the instrument's trading schedule less the caller's closures
+  (`NextBars.SCHEDULE`); an hour with under 50 open minutes leaves the schedule. `NextBars.PANEL` reproduces the
+  study's convention (the next kept rows) and is for parity checks in `walk_forward` only. Training targets are the
+  next h kept rows in both modes: V and S are summed over the same rows, so the ratio the HAR fits is consistent.
+- **Outcomes.** `walk_forward` adds `realised`, V_{t,h} over the bars the forecast covers: the next h scheduled bars,
+  NaN when one of them is missing from the panel (a thin hour, or a closure the caller did not pass), or the next h
+  kept rows under `NextBars.PANEL`. Live forecasts carry no outcome.
+- **Surprise.** RV_t over the 1-step forecast actually emitted at the previous kept bar, by the state live then; NaN
+  when that forecast was for another bar (a scheduled hour missing in between) or no held state was live for it.
+- **State files.** One folder per anchor, written to a hidden temporary folder and renamed into place, so a reader
+  sees a complete snapshot or none. Fitted arrays and mappings are read-only.
 
 ## Tests
 
 `ml/tests/volatility/`. The parity tests read the step 0 fixtures from `OKMICH_VOL_FIXTURES` (default
-`D:/data_dump/fixtures/volatility`) and skip when they are absent; the causality, live-equals-walk-forward and state
-tests run on synthetic data everywhere.
+`D:/data_dump/fixtures/volatility`) and skip when they are absent; the fixtures are not in the repository. The
+causality, live-equals-walk-forward, time and state contract tests run on synthetic data everywhere.

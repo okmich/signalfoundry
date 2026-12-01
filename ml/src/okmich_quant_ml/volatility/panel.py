@@ -84,14 +84,19 @@ def utc_offset_hours(index: pd.DatetimeIndex) -> np.ndarray:
     return (ny.tz_localize(None).asi8 - index.tz_localize(None).asi8) / 3.6e12
 
 
-def clock_fields(index: pd.DatetimeIndex) -> pd.DataFrame:
+def clock_arrays(index: pd.DatetimeIndex) -> dict[str, np.ndarray]:
     """ny_hour, dst, day (trading-day date), weekday, gap_hours and week_open for a sorted UTC index of kept bars."""
     ny = index.tz_convert(NY)
     day = (ny.tz_localize(None) + DAY_SHIFT).normalize()
-    gap = np.r_[np.nan, np.diff(index.asi8) / 3.6e12]
-    return pd.DataFrame({"ny_hour": ny.hour.to_numpy(), "dst": utc_offset_hours(index) == -4.0, "day": day,
-                         "weekday": day.dayofweek.to_numpy(), "gap_hours": gap,
-                         "week_open": np.nan_to_num(gap, nan=1e9) > 24.0}, index=index)
+    gap = np.full(len(index), np.nan)
+    gap[1:] = np.diff(index.as_unit("ns").asi8) / 3.6e12
+    return {"ny_hour": ny.hour.to_numpy(), "dst": utc_offset_hours(index) == -4.0, "day": day.to_numpy(),
+            "weekday": day.dayofweek.to_numpy(), "gap_hours": gap, "week_open": np.nan_to_num(gap, nan=1e9) > 24.0}
+
+
+def clock_fields(index: pd.DatetimeIndex) -> pd.DataFrame:
+    """``clock_arrays`` as a frame on ``index``."""
+    return pd.DataFrame(clock_arrays(index), index=index)
 
 
 def kept_mask(index: pd.DatetimeIndex, instrument: Instrument) -> np.ndarray:
@@ -112,6 +117,8 @@ def kept_mask(index: pd.DatetimeIndex, instrument: Instrument) -> np.ndarray:
 def with_clock(bars: pd.DataFrame, instrument: Instrument) -> pd.DataFrame:
     """Drop the roll hour, masked slots, closed days and thin hours, then add the clock fields and ret."""
     keep = kept_mask(bars.index, instrument) & (bars["n_sub"].to_numpy() >= MIN_SUB)
+    if not keep.any():
+        raise PanelError(f"{instrument.name}: no hour has {MIN_SUB} valid 5-minute bars outside the dropped slots")
     out = bars[keep].copy()
     clock = clock_fields(out.index)
     for col in clock.columns:
@@ -126,12 +133,14 @@ def hourly_panel(five_min: pd.DataFrame, instrument: Instrument, drops: pd.DataF
 
     ``drops``: optional [start, end) UTC windows (columns ``start``, ``end``) of corrupt or spliced data; their 5-minute
     bars are removed before the hours are formed, so a hour left with fewer than 10 bars is dropped like a thin hour.
-    Bars with a non-finite or non-positive close are invalid values and are removed; prices are never edited.
+    Bars with a non-finite or non-positive close are invalid values and are removed; prices are never edited. Any
+    timestamp resolution is accepted (it is converted to nanoseconds). Raises ``PanelError`` when no hour is kept.
     """
     missing = [c for c in FIVE_MIN_COLUMNS if c not in five_min.columns]
     if missing:
         raise PanelError(f"{instrument.name}: 5-minute bars lack {missing}")
     _check_utc(five_min.index, instrument.name)
+    five_min = five_min.set_axis(five_min.index.as_unit("ns"))          # one timestamp unit from here on
     if len(five_min) and (five_min.index.asi8 % FIVE_MIN.value).any():
         raise ClockError(f"{instrument.name}: 5-minute bars must open on the 5-minute grid")
     five = apply_drops(five_min.loc[:, list(FIVE_MIN_COLUMNS)], drops)
