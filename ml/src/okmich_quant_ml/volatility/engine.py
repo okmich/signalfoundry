@@ -32,12 +32,13 @@ from types import MappingProxyType
 import numpy as np
 import pandas as pd
 
-from okmich_quant_ml.volatility.errors import PanelError, StaleStateError, StateMismatchError, VolError
+from okmich_quant_core.market_session import to_utc
+from okmich_quant_ml.volatility.errors import PanelError, StaleDataError, StaleStateError, StateMismatchError, VolError
 from okmich_quant_ml.volatility.forecasters import (MIN_TRAIN_WEEKS, Horizon, SymbolFit, deseasonalised, fit_symbol,
                                                     forward_sum, predict_linear)
 from okmich_quant_ml.volatility.instruments import FXPIG_INSTRUMENTS, Instrument
-from okmich_quant_ml.volatility.schedule import (HOUR, REFIT_DAYS, TRAIN_MONTHS, NextBars, ScheduleGrid, anchors,
-                                                 due_anchor, previous_anchor, train_start)
+from okmich_quant_ml.volatility.schedule import (ANCHOR_ORIGIN, HOUR, REFIT_DAYS, TRAIN_MONTHS, NextBars, ScheduleGrid,
+                                                 anchors, due_anchor, previous_anchor, train_start)
 from okmich_quant_ml.volatility.state import VolState, saved_states
 
 MAX_STATE_AGE = pd.Timedelta(days=56)
@@ -64,6 +65,9 @@ class VolConfig:
     train_months: int = TRAIN_MONTHS
     refit_days: int = REFIT_DAYS
     next_bars: NextBars = NextBars.SCHEDULE
+    anchor_origin: pd.Timestamp = ANCHOR_ORIGIN       # the refit grid: anchor_origin + k * refit_days
+    utc_offset: float = 0.0                           # hours ahead of UTC of naive times passed to the engine
+    max_missing_hours: int = 2                        # scheduled hours a live forecast tolerates without a bar
 
     def __post_init__(self) -> None:
         if not self.symbols or len(set(self.symbols)) != len(self.symbols):
@@ -77,6 +81,10 @@ class VolConfig:
             raise ValueError("train_months and refit_days must be positive")
         if not isinstance(self.next_bars, NextBars):
             raise ValueError("next_bars must be a NextBars member")
+        if self.anchor_origin.tz is None:
+            raise ValueError("anchor_origin must be timezone-aware")
+        if self.max_missing_hours < 0:
+            raise ValueError("max_missing_hours must be non-negative")
         chosen = {s: {h: ForecasterKind(k) for h, k in self.forecaster.get(s, {}).items()} for s in self.symbols}
         for s, by_h in chosen.items():
             for h in self.horizons:
@@ -92,7 +100,8 @@ class VolConfig:
         payload = {"symbols": list(self.symbols), "horizons": [str(h) for h in self.horizons],
                    "forecaster": {s: {str(h): str(k) for h, k in v.items()} for s, v in self.forecaster.items()},
                    "instruments": {s: self.instruments[s].to_record() for s in self.symbols},
-                   "train_months": self.train_months, "refit_days": self.refit_days}
+                   "train_months": self.train_months, "refit_days": self.refit_days,
+                   "anchor_origin": self.anchor_origin.tz_convert("UTC").isoformat()}
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -239,9 +248,16 @@ class VolEngine:
                 fits[s] = f
         return VolState(anchor, train_start(anchor, cfg.train_months), refit_index, cfg.digest(), fits)
 
+    def _utc(self, ts: pd.Timestamp | str | None) -> pd.Timestamp:
+        """A caller's time in UTC: aware as it is, naive with the config's ``utc_offset``; None is now."""
+        if ts is None:
+            return pd.Timestamp.now(tz="UTC")
+        return to_utc(pd.Timestamp(ts), self.config.utc_offset if pd.Timestamp(ts).tz is None else None)
+
     def fit(self, panels: Mapping[str, pd.DataFrame], as_of: pd.Timestamp) -> "VolEngine":
         """A new engine holding the state fitted on the bars closed by ``as_of`` in the ``train_months`` before it (use
         a grid anchor, see ``due_anchor``), with the held state kept as the previous one."""
+        as_of = self._utc(as_of)
         if self.state is None:
             return VolEngine(self.config, self._fit_at(panels, as_of, 0))
         new = self._fit_at(panels, as_of, self.state.refit_index + 1)
@@ -250,9 +266,10 @@ class VolEngine:
         previous = self.previous if self.previous is not None and self.previous.anchor < as_of else None
         return VolEngine(self.config, new, previous)
 
-    def due_anchor(self, now: pd.Timestamp) -> pd.Timestamp | None:
-        """The grid anchor a refit is owed for, or None when the held state is already at it."""
-        a = due_anchor(now, self.config.refit_days)
+    def due_anchor(self, now: pd.Timestamp | None = None) -> pd.Timestamp | None:
+        """The grid anchor a refit is owed for at ``now`` (default: the system clock), or None when the held state is
+        already at it."""
+        a = due_anchor(self._utc(now), self.config.refit_days, self.config.anchor_origin)
         return None if self.state is not None and self.state.anchor >= a else a
 
     def _active(self, bar: pd.Timestamp) -> VolState | None:
@@ -265,13 +282,16 @@ class VolEngine:
     # -- forecasts ------------------------------------------------------------------------------------------------
     def forecast(self, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp | None = None,
                  closures: Mapping[str, pd.DataFrame] | None = None, emitted: VolForecast | None = None) -> VolForecast:
-        """Forecasts from the latest bar closed by ``at`` for every configured symbol, on the trading schedule less
-        ``closures`` (per symbol, [start, end) windows). ``at=None`` takes every panel row as closed. ``emitted`` is
+        """Forecasts from the latest bar closed by ``at`` (default: the system clock; naive times use the config's
+        ``utc_offset``) for every configured symbol, on the trading schedule less ``closures`` (per symbol, [start, end)
+        windows). Raises ``StaleDataError`` when more than ``max_missing_hours`` scheduled hours have closed since the
+        latest bar (a stopped feed). ``emitted`` is
         what an earlier call returned (live: the previous call, or the forecast log after a restart): ``surprise``
         then divides by the 1-step forecast actually issued at the previous kept bar; a symbol without that row in
         ``emitted`` recomputes it from the state live for that bar."""
         if self.state is None:
             raise VolError("fit or load a state first")
+        at = self._utc(at)
         closures = closures or {}
         frames = []
         for s in self.config.symbols:
@@ -279,11 +299,11 @@ class VolEngine:
                 raise PanelError(f"no panel for {s}")
             panel, inst = panels[s], self.config.instruments[s]
             idx = panel.index
-            p = len(idx) if at is None else int(idx.searchsorted(at - HOUR, side="right"))
+            p = int(idx.searchsorted(at - HOUR, side="right"))
             if p == 0:
                 raise PanelError(f"{s}: no bar closed by {at}")
             bar = idx[p - 1]
-            decision = bar + HOUR if at is None else at
+            decision = at
             state = self._active(bar)
             if state is None:
                 raise StateMismatchError(f"{s}: no held state was live for the bar at {bar}; the held anchors are "
@@ -294,7 +314,11 @@ class VolEngine:
             fit = state.fits.get(s)
             if fit is None:
                 raise PanelError(f"{s}: the state anchored at {state.anchor} holds no fit (under 4 weeks of bars)")
-            grid = ScheduleGrid(inst, idx[max(p - 2, 0)], bar, closures.get(s))
+            grid = ScheduleGrid(inst, idx[max(p - 2, 0)], max(bar, at), closures.get(s))
+            missed = int(grid.grid.searchsorted(at - HOUR, side="right") - grid.grid.searchsorted(bar, side="right"))
+            if missed > self.config.max_missing_hours:
+                raise StaleDataError(f"{s}: the latest closed bar opened at {bar}; {missed} scheduled hours have closed "
+                                     f"since, by {at} (limit {self.config.max_missing_hours}): the feed has stopped")
             seed = _emitted_h1(emitted, s, idx[p - 2]) if emitted is not None and p >= 2 else None
             if seed is not None:
                 block = _block(panel, inst, fit, p - 1, p, self.config.horizons, NextBars.SCHEDULE, grid, False)
@@ -321,13 +345,15 @@ class VolEngine:
         anchor at or before it. ``next_bars`` defaults to the config's; ``NextBars.PANEL`` is the study's convention
         (``closures`` apply to ``NextBars.SCHEDULE`` only)."""
         mode = self.config.next_bars if next_bars is None else next_bars
+        start = self._utc(start)
+        end = None if end is None else self._utc(end)
         missing = [s for s in self.config.symbols if s not in panels]
         if missing:
             raise PanelError(f"no panel for {missing}")
         closures = closures or {}
         last = max(panels[s].index[-1] for s in self.config.symbols)
         end = last if end is None else min(end, last)
-        marks = anchors(start, end, self.config.refit_days)
+        marks = anchors(start, end, self.config.refit_days, self.config.anchor_origin)
         windows = list(zip(marks[:-1], marks[1:]))
         states = tuple(self._fit_at(panels, a, k) for k, (a, _) in enumerate(windows))
         seed_state = None                                    # the anchor before the first window, fitted on demand
@@ -351,7 +377,7 @@ class VolEngine:
                     if before >= a:
                         p0, lead = p0 - 1, 1
                     else:
-                        prior_anchor = previous_anchor(a, self.config.refit_days)
+                        prior_anchor = previous_anchor(a, self.config.refit_days)                   # same grid
                         if k == 0 and seed_state is None and before >= prior_anchor:
                             seed_state = self._fit_at(panels, prior_anchor, -1)
                         prior = seed_state if k == 0 else states[k - 1]

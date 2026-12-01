@@ -26,6 +26,10 @@ class PoolError(VolError):
     """Basket symbols missing at a forecast, or pool symbols missing at a refit."""
 
 
+class StaleDataError(VolError):
+    """The latest closed bar is older than the trading schedule allows: the feed has stopped."""
+
+
 class StaleStateError(VolError):
     """The state a forecast would use is older than the hard limit (56 days)."""
 

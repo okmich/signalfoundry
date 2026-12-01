@@ -1,6 +1,7 @@
 """Instruments: asset class, point size, and the hours and days that are not a market for a symbol.
 
-A non-crypto trading day runs 18:00 → 17:00 New York; the 17:00 roll hour is never kept. ``masked_slots`` are further
+A non-crypto trading day runs 18:00 → 17:00 New York (``okmich_quant_core.market_session``); the 17:00 roll hour is
+never kept. ``masked_slots`` are further
 (New York DST flag, New York hour) slots that are not a market for the symbol; they are dropped like the roll hour, and
 the symbol's day and week count only its kept hours.
 The registry ships with the 25 FXPIG symbols the volatility study
@@ -11,7 +12,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 
-ROLL_HOUR_NY = 17
+from okmich_quant_core.market_session import ROLL_HOUR as ROLL_HOUR_NY
 
 
 class AssetClass(enum.StrEnum):

@@ -23,7 +23,8 @@ import pandas as pd
 
 from okmich_quant_ml.volatility.errors import ClockError
 from okmich_quant_ml.volatility.instruments import Instrument
-from okmich_quant_ml.volatility.panel import DAY_SHIFT, FIVE_MIN, MIN_SUB, NY, clock_arrays, kept_mask
+from okmich_quant_core.market_session import trading_day
+from okmich_quant_ml.volatility.panel import FIVE_MIN, MIN_SUB, NY, clock_arrays, kept_mask
 
 ANCHOR_ORIGIN = pd.Timestamp("2025-03-03 00:00", tz=NY)
 REFIT_DAYS = 28
@@ -110,9 +111,8 @@ def schedule_grid(instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp
     Friday trading days on non-crypto), less the hours ``closures`` leave with under 50 open minutes."""
     hours = pd.date_range(start.tz_convert("UTC").ceil("h"), end.tz_convert("UTC"), freq="h")
     keep = kept_mask(hours, instrument)
-    day = (hours.tz_convert(NY).tz_localize(None) + DAY_SHIFT).normalize()
     if not instrument.is_crypto:
-        keep &= day.dayofweek < 5
+        keep &= trading_day(hours).dayofweek < 5
     windows = closure_windows(closures)
     if len(windows):
         keep &= _open_time(hours, windows) >= MIN_OPEN.value

@@ -27,11 +27,13 @@ def test_panel_validation():
     five = synthetic_five_minute("2025-01-06", "2025-01-08")
     inst = FXPIG_INSTRUMENTS["EURUSD"]
     with pytest.raises(ClockError):
-        hourly_panel(five.tz_localize(None), inst)
+        hourly_panel(five.set_axis(five.index + pd.Timedelta(minutes=1)), inst)    # off the 5-minute grid
     with pytest.raises(ClockError):
-        hourly_panel(five.set_axis(five.index + pd.Timedelta(minutes=1)), inst)
+        hourly_panel(five.iloc[::-1], inst)                                       # not sorted
     with pytest.raises(PanelError):
-        hourly_panel(five.drop(columns=["spread"]), inst)
+        hourly_panel(five.drop(columns=["close"]), inst)
+    with pytest.raises(ClockError):
+        hourly_panel(five.reset_index(drop=True), inst)                            # no DatetimeIndex
 
 
 def test_panel_kept_hours_and_drops():

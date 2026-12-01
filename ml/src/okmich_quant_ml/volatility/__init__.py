@@ -5,7 +5,7 @@ promotion spec is ``ideation/vol_forecast_horse_race_promotion.md`` in the lab. 
 foundations and F1 (HAR seasonal).
 
     from okmich_quant_ml.volatility import VolConfig, VolEngine, hourly_panels, FXPIG_INSTRUMENTS
-    panels = hourly_panels(five_min, FXPIG_INSTRUMENTS)                 # 5m bars in UTC → kept hourly bars
+    panels = hourly_panels(bars, FXPIG_INSTRUMENTS, utc_offset=2)      # broker bars (naive, UTC+2) → hourly bars
     engine = VolEngine(VolConfig(symbols=("EURUSD", "US500")))
     wf = engine.walk_forward(panels, start=pd.Timestamp("2025-03-03", tz="America/New_York"))
     features = wf.forecasts.features()                                  # join as-of on available_at
@@ -14,7 +14,8 @@ from okmich_quant_ml.volatility.calendar import (MAJOR_EVENTS, MONTHLY_EVENTS, R
                                                  coverage_end, load_calendar)
 from okmich_quant_ml.volatility.engine import ForecasterKind, VolConfig, VolEngine, VolForecast, WalkForward
 from okmich_quant_ml.volatility.errors import (CalendarCoverageError, ClockError, PanelError, PoolError,
-                                               StaleStateError, StateMismatchError, StateVersionError, VolError)
+                                               StaleDataError, StaleStateError, StateMismatchError, StateVersionError,
+                                               VolError)
 from okmich_quant_ml.volatility.forecasters import Horizon, SymbolFit, fit_symbol
 from okmich_quant_ml.volatility.instruments import (FXPIG_BASKET, FXPIG_INSTRUMENTS, FXPIG_POOL, AssetClass,
                                                     Instrument, instrument)
@@ -26,7 +27,7 @@ from okmich_quant_ml.volatility.state import VolState, saved_states
 __all__ = [
     "AssetClass", "CalendarCoverageError", "ClockError", "FXPIG_BASKET", "FXPIG_INSTRUMENTS", "FXPIG_POOL",
     "ForecasterKind", "Horizon", "Instrument", "MAJOR_EVENTS", "MONTHLY_EVENTS", "NextBars", "PanelError", "PoolError",
-    "ReleaseEvent", "SeasonalProfile", "StaleStateError", "StateMismatchError", "StateVersionError", "SymbolFit",
+    "ReleaseEvent", "SeasonalProfile", "StaleDataError", "StaleStateError", "StateMismatchError", "StateVersionError", "SymbolFit",
     "VolConfig", "VolEngine", "VolError", "VolForecast", "VolState", "WalkForward", "anchors", "check_coverage",
     "coverage_end", "due_anchor", "fit_symbol", "hourly_panel", "hourly_panels", "instrument", "load_calendar",
     "saved_states", "schedule_grid",

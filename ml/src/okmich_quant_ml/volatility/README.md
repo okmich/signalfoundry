@@ -11,12 +11,33 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
   (realised ÷ the 1-step forecast made a bar earlier).
 - **Vol targeting** (books that size positions to a variance target) arrives with a later build step.
 
+## Inputs
+
+- **Bars:** OHLC of 5 minutes or finer, per symbol, from any source (MT5, Binance, IB, ...). `spread` and `volume` are
+  used when present and are optional; finer bars are aggregated to 5 minutes; coarser bars are refused, because an
+  hour's realised variance needs returns inside the hour.
+- **Time:** stamps in the source's own time. Timezone-aware stamps (any zone) are read as they are; naive broker or
+  system stamps need `utc_offset`, the hours they run ahead of UTC (`hourly_panels(..., utc_offset=2)`,
+  `VolConfig(..., utc_offset=2)` for the times passed to the engine). Without it, stamps are read as UTC. A server on
+  New York time (MT5 "New York close") is New York + N h, so its UTC offset moves at each US daylight-saving switch:
+  a live caller reads the broker's current offset each cycle; history is converted per bar (for FXPIG,
+  `okmich_quant_utils.ohlc_audit`'s profile clock) or passed timezone-aware.
+- **Sessions:** the trading day, the week, the roll hour, the session buckets and the cash sessions are
+  `okmich_quant_core.market_session`'s, one definition for every asset class and venue (UTC in and out; New York,
+  London and Tokyo daylight saving inside).
+- **Clock guard:** a wrong offset fails loudly instead of shifting every hour. `ClockError` when a non-crypto bar falls
+  in the weekend close (Friday 17:00 to Sunday 17:00 New York), or when index or metal bars fill the roll hour
+  (17:00-18:00 New York, the CME daily break) on most days; the message names the offset that fits. Known bad windows
+  go in `drops`.
+- **Calendars** come from the caller: venue closures (`closures`, for FXPIG from `ohlc_audit`'s profile) and the
+  release calendar.
+
 ## Build stage
 
 | part | module | status |
 |---|---|---|
 | instruments (25 FXPIG symbols; callers may pass their own) | `instruments.py` | built |
-| hourly panel from 5-minute bars, kept-hour rule, New York clock | `panel.py` | built, equals the study's builder |
+| hourly panel: bars of 5 min or finer, any source and offset, clock guard | `panel.py` | built, equals the study's builder |
 | seasonal profile | `profile.py` | built |
 | release calendar reader and coverage rule | `calendar.py` | built |
 | refit grid, training window, next-bar convention | `schedule.py` | built |
@@ -34,7 +55,7 @@ Research (walk-forward, out of sample only):
 import pandas as pd
 from okmich_quant_ml.volatility import FXPIG_INSTRUMENTS, VolConfig, VolEngine, hourly_panels
 
-panels = hourly_panels(five_min, FXPIG_INSTRUMENTS)          # 5-minute bars per symbol, UTC index
+panels = hourly_panels(bars, FXPIG_INSTRUMENTS)              # aware stamps, or naive with utc_offset=...
 engine = VolEngine(VolConfig(symbols=("EURUSD", "US500")))
 wf = engine.walk_forward(panels, start=pd.Timestamp("2025-03-03", tz="America/New_York"))
 features = wf.forecasts.features()                           # indexed by available_at: join as-of (backward)
@@ -43,11 +64,14 @@ features = wf.forecasts.features()                           # indexed by availa
 Live (refit at the due grid anchor, forecast the latest closed bar from the saved state):
 
 ```python
+offset = broker_utc_offset()                                 # hours the broker's stamps run ahead of UTC, now
+config = VolConfig(symbols=symbols, utc_offset=offset)
+panels = hourly_panels(bars, instruments, utc_offset=offset)
 engine = VolEngine.load(config, state_dir)                   # the latest snapshot and the one before it
-if (anchor := engine.due_anchor(now)) is not None:
+if (anchor := engine.due_anchor()) is not None:              # default now: the system clock
     engine = engine.fit(panels, as_of=anchor)                # keeps the held state as the previous one
     engine.save(state_dir)
-forecast = engine.forecast(panels, at=now, closures=closures, emitted=last)   # last: the previous call's result
+forecast = engine.forecast(panels, closures=closures, emitted=last)   # at: now; last: the previous call's result
 ```
 
 `closures` maps a symbol to its venue's closure windows (columns `start`, `end`, timezone-aware): holidays and early
@@ -56,13 +80,16 @@ bar that closes at an anchor is forecast by the earlier state.
 
 ## Conventions
 
-- **Bars and time.** A bar is stamped at its open in UTC and closes an hour later. `fit(as_of)` reads only bars closed
-  by `as_of`; `forecast(at)` forecasts from the latest bar closed by `at` (`at=None` takes every panel row as closed).
-  A forecast made with bar t has `available_at` = t + 1 h. `features()` is sorted by `available_at` across symbols for
+- **Bars and time.** Inside the toolkit a bar is stamped at its open in UTC and closes an hour later; every output
+  time is timezone-aware UTC (`tz_convert` to any zone). `fit(as_of)` reads only bars closed by `as_of`;
+  `forecast(at)` forecasts from the latest bar closed by `at` (default: the system clock). A forecast made with bar t
+  has `available_at` = t + 1 h. `features()` is sorted by `available_at` across symbols for
   `pd.merge_asof(..., by="symbol")`.
+- **Stale feed.** `forecast` raises `StaleDataError` when more than `max_missing_hours` (default 2) scheduled hours
+  have closed since the latest bar: the feed has stopped. A weekend or a passed closure is not a missing hour.
 - **Units.** `variance` is the sum of squared hourly log returns expected over the horizon (not annualised).
-- **Refits.** Every 28 days at Monday 00:00 New York on the grid 2025-03-03 + 28k days, on the 12 months before the
-  anchor.
+- **Refits.** Every 28 days at Monday 00:00 New York on the grid `anchor_origin` + 28k days (default 2025-03-03, the
+  study's), on the 12 months before the anchor.
 - **Which state.** The forecast for bar t uses the state of the latest anchor at or before t, in live and walk-forward
   alike. The engine holds the live state and the one before it. A state anchored after the bar raises
   `StateMismatchError`, and so does one fitted under another config or instrument definition (the config digest covers
