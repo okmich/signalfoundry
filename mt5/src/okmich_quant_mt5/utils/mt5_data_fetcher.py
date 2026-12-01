@@ -42,8 +42,11 @@ _PRICE_COLUMNS = ["open", "high", "low", "close"]
 _SEAM_BARS = 12
 # No broker server clock runs more than 14 h ahead of UTC, so this query end always covers the newest bar.
 _QUERY_END_MARGIN = timedelta(hours=14)
-# Every MT5 "Max bars in chart" preset is a multiple of this.
-_MAXBARS_PRESET_STEP = 5000
+# The finite MT5 "Max bars in chart" presets. A terminal whose setting was raised but not yet restarted cuts a fetch at
+# the old preset while reporting the new one.
+_MAXBARS_PRESETS = frozenset({5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000, 10_000_000})
+# Temporary files the downloader writes into the destination before renaming them into place; never read as data.
+_TEMP_PREFIX = ".partial-"
 # A live tick's server time sits within this many seconds of a whole quarter-hour offset from the host clock.
 _FRESH_TICK_RESIDUAL_S = 60
 
@@ -235,9 +238,10 @@ def _fetch_server_bars(symbol: str, timeframe: int, start: pd.Timestamp) -> pd.D
 def _check_bar_cap(bars: pd.DataFrame, start: pd.Timestamp, timeframe: int) -> Optional[str]:
     """A fetch cut by the terminal's 'Max bars in chart' returns the newest N bars and no error.
 
-    Refused when the count reaches the terminal's ``maxbars``, or when it is a multiple of every preset's step and the
-    first bar comes after the requested start: the terminal can return exactly 100,000 bars after the setting is
-    raised and before it is restarted, while already reporting the new ``maxbars``.
+    Refused when the count reaches the terminal's ``maxbars``, or when it equals one of the presets and the first bar
+    comes after the requested start: the terminal can return exactly 100,000 bars after the setting is raised and
+    before it is restarted, while already reporting the new ``maxbars``. A full history that starts after the
+    requested start (the server holds no older bars) passes unless its length is exactly a preset.
     """
     count = len(bars)
     info = mt5.terminal_info()
@@ -246,7 +250,7 @@ def _check_bar_cap(bars: pd.DataFrame, start: pd.Timestamp, timeframe: int) -> O
     hint = "set 'Max bars in chart' to Unlimited and restart the terminal"
     if maxbars and count >= maxbars:
         return f"the fetch returned {count} bars, the terminal's 'Max bars in chart' ({maxbars}): {hint}"
-    if count % _MAXBARS_PRESET_STEP == 0 and bars.index[0] > start + bar:
+    if count in _MAXBARS_PRESETS and bars.index[0] > start + bar:
         return (f"the fetch returned exactly {count} bars, starting at {bars.index[0]} instead of {start}: a terminal bar "
                 f"cap, not the start of the server's history. {hint}")
     return None
@@ -414,7 +418,7 @@ class MT5MarketDataFetcher:
     def _save_merged_atomically(self, merged_df: pd.DataFrame, symbol: str) -> None:
         """Write merged data to a temp file, then atomically replace the final file."""
         final_path = os.path.join(self.config.destination_path, f"{symbol}.parquet")
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".parquet", dir=self.config.destination_path)
+        temp_fd, temp_path = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=".parquet", dir=self.config.destination_path)
         try:
             os.close(temp_fd)
             merged_df.to_parquet(temp_path, compression="gzip")
@@ -432,7 +436,7 @@ class MT5MarketDataFetcher:
         Only then writes to the real file, preserving the original on failure.
         """
         hdf5_path = os.path.join(self.config.destination_path, "price_data.h5")
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".h5", dir=self.config.destination_path)
+        temp_fd, temp_path = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=".h5", dir=self.config.destination_path)
         try:
             os.close(temp_fd)
             # Write to temp file to validate serialization before touching the real file
@@ -476,12 +480,20 @@ class MT5MarketDataFetcher:
         return None
 
     def _folder_labels(self) -> list:
-        """The tz label of every data file already in the destination (None for a naive index)."""
+        """The tz label of every data file already in the destination (None for a naive index).
+
+        The downloader's own temporary files are skipped, and so is a file that cannot be read (a temporary file a
+        killed run left behind under an older name, for one), with a warning.
+        """
         labels = []
         if self.config.write_mode == WriteMode.PARQUET:
             for name in sorted(os.listdir(self.config.destination_path)):
-                if name.endswith(".parquet"):
+                if not name.endswith(".parquet") or name.startswith(_TEMP_PREFIX):
+                    continue
+                try:
                     labels.append(pd.read_parquet(os.path.join(self.config.destination_path, name), columns=[]).index.tz)
+                except Exception as exc:
+                    logger.warning(f"Skipping {name} when reading the destination's tz labels: it cannot be read ({exc})")
         elif self.config.write_mode == WriteMode.HDF5:
             hdf5_path = os.path.join(self.config.destination_path, "price_data.h5")
             if os.path.exists(hdf5_path):

@@ -203,6 +203,28 @@ def test_new_file_takes_the_most_common_folder_label(make_fetcher):
     assert str(written(fetcher, "NEW").index.tz) == str(written(fetcher, "A").index.tz)
 
 
+def test_leftover_temporary_and_unreadable_files_do_not_block_a_new_symbol(make_fetcher, caplog):
+    """A killed run can leave a 0-byte temporary file: under the downloader's prefix it is skipped, under any other name
+    it is unreadable and skipped with a warning."""
+    fake = FakeMT5({s: server_bars(seed=i) for i, s in enumerate(("A", "NEW"))})
+    fetcher = make_fetcher(fake, symbols=("NEW",))
+    store(fetcher, "A", fake.bars["A"], "+03:00")
+    dest = fetcher.config.destination_path
+    for name in (f"{fetcher_mod._TEMP_PREFIX}x1.parquet", "tmpk2v9q1.parquet"):
+        open(os.path.join(dest, name), "wb").close()
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert fetcher.fetch_and_save_data() == {"NEW": True}
+    assert str(written(fetcher, "NEW").index.tz) == str(written(fetcher, "A").index.tz)
+    assert "tmpk2v9q1.parquet" in caplog.text and fetcher_mod._TEMP_PREFIX not in caplog.text
+
+
+def test_saves_leave_no_temporary_file(make_fetcher):
+    fake = FakeMT5({"EURUSD": server_bars()})
+    fetcher = make_fetcher(fake)
+    assert fetcher.fetch_and_save_data() == {"EURUSD": True}
+    assert sorted(os.listdir(fetcher.config.destination_path)) == ["EURUSD.parquet", "_metadata.json"]
+
+
 def test_empty_folder_decodes_the_freshest_tick(make_fetcher):
     """The first symbol's tick is stale (market closed); a live one elsewhere in the run gives the offset."""
     fake = FakeMT5({"EURUSD": server_bars(), "BTCUSD": server_bars(seed=1)},
@@ -237,6 +259,14 @@ def test_fetch_cut_at_a_preset_before_restart_is_refused(make_fetcher, caplog):
     with caplog.at_level(logging.ERROR, logger=LOGGER):
         assert fetcher.fetch_and_save_data() == {"EURUSD": False}
     assert "exactly 5000 bars" in caplog.text and "restart the terminal" in caplog.text
+
+
+def test_a_full_history_that_is_a_multiple_of_5000_but_no_preset_is_kept(make_fetcher):
+    """The server's history starts after the requested start and holds exactly 15,000 bars: not a cap."""
+    fake = FakeMT5({"EURUSD": server_bars(days=53).iloc[-15_000:]})
+    fetcher = make_fetcher(fake, start_days=60)
+    assert fetcher.fetch_and_save_data() == {"EURUSD": True}
+    assert len(written(fetcher, "EURUSD")) == 15_000
 
 
 def test_invalid_params_error_carries_the_maxbars_hint(make_fetcher, caplog):
