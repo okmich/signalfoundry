@@ -11,16 +11,15 @@ def _utc(*stamps: str) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(list(stamps), tz="UTC")
 
 
-def test_to_utc_reads_naive_stamps_with_the_offset_and_aware_stamps_as_they_are():
+def test_to_utc_reads_stamps_by_their_own_timezone():
     naive = pd.DatetimeIndex(["2025-01-15 12:00"])
-    assert to_utc(naive, 2)[0] == pd.Timestamp("2025-01-15 10:00", tz="UTC")
-    assert to_utc(naive)[0] == pd.Timestamp("2025-01-15 12:00", tz="UTC")          # no offset: the stamps are UTC
+    assert to_utc(naive)[0] == pd.Timestamp("2025-01-15 12:00", tz="UTC")          # naive: taken as UTC
     athens = pd.DatetimeIndex(["2025-07-15 12:00"]).tz_localize("Europe/Athens")
     assert to_utc(athens)[0] == pd.Timestamp("2025-07-15 09:00", tz="UTC")
-    assert to_utc(pd.Timestamp("2025-01-15 12:00"), -5) == pd.Timestamp("2025-01-15 17:00", tz="UTC")
+    fixed = pd.DatetimeIndex(["2025-01-15 12:00"]).tz_localize("+02:00")
+    assert to_utc(fixed)[0] == pd.Timestamp("2025-01-15 10:00", tz="UTC")
+    assert to_utc(pd.Timestamp("2025-01-15 12:00", tz="America/New_York")) == pd.Timestamp("2025-01-15 17:00", tz="UTC")
     assert str(to_utc(naive).dtype) == "datetime64[ns, UTC]"
-    with pytest.raises(ValueError):
-        to_utc(athens, 3)
 
 
 def test_the_roll_hour_follows_new_york_daylight_saving():

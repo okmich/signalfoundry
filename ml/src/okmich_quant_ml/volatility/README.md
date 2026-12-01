@@ -16,19 +16,19 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
 - **Bars:** OHLC of 5 minutes or finer, per symbol, from any source (MT5, Binance, IB, ...). `spread` and `volume` are
   used when present and are optional; finer bars are aggregated to 5 minutes; coarser bars are refused, because an
   hour's realised variance needs returns inside the hour.
-- **Time:** stamps in the source's own time. Timezone-aware stamps (any zone) are read as they are; naive broker or
-  system stamps need `utc_offset`, the hours they run ahead of UTC (`hourly_panels(..., utc_offset=2)`,
-  `VolConfig(..., utc_offset=2)` for the times passed to the engine). Without it, stamps are read as UTC. A server on
-  New York time (MT5 "New York close") is New York + N h, so its UTC offset moves at each US daylight-saving switch:
-  a live caller reads the broker's current offset each cycle; history is converted per bar (for FXPIG,
-  `okmich_quant_utils.ohlc_audit`'s profile clock) or passed timezone-aware.
+- **Time:** every stamp is read by its own timezone, so the offset comes from the data (any zone; naive stamps are
+  taken as UTC). The stamps must carry their true timezone. MT5 bar times are the server's clock with no timezone, and
+  a "New York close" server runs New York time plus a fixed number of hours (ICMarkets + 7: UTC+2 in winter, UTC+3 in
+  summer), so a single label such as `+02:00` is an hour wrong from March to November. Such bars get their true time
+  first. For a broker profiled in `okmich_quant_utils.ohlc_audit`, whose clock also records past changes of the shift
+  (FXPIG: + 7, + 9 from 2024-06-05, ...), `get_profile("FXPIG-Server").clock.to_utc(raw.index, symbol)` does it.
 - **Sessions:** the trading day, the week, the roll hour, the session buckets and the cash sessions are
   `okmich_quant_core.market_session`'s, one definition for every asset class and venue (UTC in and out; New York,
   London and Tokyo daylight saving inside).
-- **Clock guard:** a wrong offset fails loudly instead of shifting every hour. `ClockError` when a non-crypto bar falls
-  in the weekend close (Friday 17:00 to Sunday 17:00 New York), or when index or metal bars fill the roll hour
-  (17:00-18:00 New York, the CME daily break) on most days; the message names the offset that fits. Known bad windows
-  go in `drops`.
+- **Clock guard:** a wrong timezone fails loudly instead of shifting every hour. `ClockError` when a non-crypto bar
+  falls in the weekend close (Friday 17:00 to Sunday 17:00 New York), or when index or metal bars fill the roll hour
+  (17:00-18:00 New York, the CME daily break) on most days; the message says how many hours off the stamps run. Known
+  bad windows go in `drops`.
 - **Calendars** come from the caller: venue closures (`closures`, for FXPIG from `ohlc_audit`'s profile) and the
   release calendar.
 
@@ -37,7 +37,7 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
 | part | module | status |
 |---|---|---|
 | instruments (25 FXPIG symbols; callers may pass their own) | `instruments.py` | built |
-| hourly panel: bars of 5 min or finer, any source and offset, clock guard | `panel.py` | built, equals the study's builder |
+| hourly panel: bars of 5 min or finer, any source and timezone, clock guard | `panel.py` | built, equals the study's builder |
 | seasonal profile | `profile.py` | built |
 | release calendar reader and coverage rule | `calendar.py` | built |
 | refit grid, training window, next-bar convention | `schedule.py` | built |
@@ -55,7 +55,7 @@ Research (walk-forward, out of sample only):
 import pandas as pd
 from okmich_quant_ml.volatility import FXPIG_INSTRUMENTS, VolConfig, VolEngine, hourly_panels
 
-panels = hourly_panels(bars, FXPIG_INSTRUMENTS)              # aware stamps, or naive with utc_offset=...
+panels = hourly_panels(bars, FXPIG_INSTRUMENTS)              # stamps with their true timezone
 engine = VolEngine(VolConfig(symbols=("EURUSD", "US500")))
 wf = engine.walk_forward(panels, start=pd.Timestamp("2025-03-03", tz="America/New_York"))
 features = wf.forecasts.features()                           # indexed by available_at: join as-of (backward)
@@ -64,9 +64,8 @@ features = wf.forecasts.features()                           # indexed by availa
 Live (refit at the due grid anchor, forecast the latest closed bar from the saved state):
 
 ```python
-offset = broker_utc_offset()                                 # hours the broker's stamps run ahead of UTC, now
-config = VolConfig(symbols=symbols, utc_offset=offset)
-panels = hourly_panels(bars, instruments, utc_offset=offset)
+config = VolConfig(symbols=symbols)
+panels = hourly_panels(bars, instruments)                    # stamps with their true timezone
 engine = VolEngine.load(config, state_dir)                   # the latest snapshot and the one before it
 if (anchor := engine.due_anchor()) is not None:              # default now: the system clock
     engine = engine.fit(panels, as_of=anchor)                # keeps the held state as the previous one

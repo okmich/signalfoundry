@@ -1,5 +1,5 @@
-"""The production input contract: stamps in the source's own time with a UTC offset, OHLC with optional spread and
-volume, bars of 5 minutes or finer, the weekend clock guard and the stale-feed guard."""
+"""The production input contract: stamps read by their own timezone, OHLC with optional spread and volume, bars of 5
+minutes or finer, the clock guard and the stale-feed guard."""
 from __future__ import annotations
 
 import numpy as np
@@ -20,15 +20,22 @@ def five():
     return synthetic_five_minute("2025-01-05", "2025-01-25", seed=7)
 
 
-def test_broker_time_with_its_offset_equals_utc(five):
+def test_stamps_are_read_by_their_own_timezone(five):
     utc = hourly_panel(five, INST)
-    broker = five.set_axis(five.index.tz_localize(None) + pd.Timedelta(hours=2))      # a UTC+2 server (winter)
-    pd.testing.assert_frame_equal(hourly_panel(broker, INST, utc_offset=2), utc)
-    pd.testing.assert_frame_equal(hourly_panel(five.tz_localize(None), INST), utc)     # no offset: read as UTC
-    athens = five.tz_convert("Europe/Athens")
-    pd.testing.assert_frame_equal(hourly_panel(athens, INST), utc)                     # aware: as it is
-    with pytest.raises(ValueError):
-        hourly_panel(athens, INST, utc_offset=2)
+    pd.testing.assert_frame_equal(hourly_panel(five.tz_convert("+02:00"), INST), utc)          # a UTC+2 label
+    pd.testing.assert_frame_equal(hourly_panel(five.tz_convert("Europe/Athens"), INST), utc)
+    pd.testing.assert_frame_equal(hourly_panel(five.tz_localize(None), INST), utc)             # naive: UTC
+
+
+def test_a_new_york_close_server_across_a_dst_switch():
+    """A server on New York time + 7 h: with each bar's true time the history passes the switch; under one fixed
+    +02:00 label (right in winter) the summer bars run an hour late and are refused."""
+    five = synthetic_five_minute("2025-02-23", "2025-03-22", seed=9)
+    digits = five.index.tz_convert(NY).tz_localize(None) + pd.Timedelta(hours=7)               # the server's clock
+    true = five.set_axis((digits - pd.Timedelta(hours=7)).tz_localize(NY))
+    pd.testing.assert_frame_equal(hourly_panel(true, INST), hourly_panel(five, INST))
+    with pytest.raises(ClockError, match="weekend close.*daylight-saving"):
+        hourly_panel(five.set_axis(digits.tz_localize("+02:00")), INST)
 
 
 def test_spread_and_volume_are_optional(five):
@@ -54,19 +61,20 @@ def test_finer_bars_are_aggregated_and_coarser_refused(five):
         hourly_panel(fifteen, INST)
 
 
-def test_a_wrong_offset_raises_and_names_the_right_one(five):
-    """Synthetic bars trade Sunday 18:00 to Friday 17:00 New York with the daily break, like an index CFD."""
-    broker = five.set_axis(five.index.tz_localize(None) + pd.Timedelta(hours=2))      # true offset: UTC+2
+def test_a_wrong_timezone_raises_and_says_how_far_off(five):
+    """Synthetic bars trade Sunday 18:00 to Friday 17:00 New York with the daily break, like an index CFD. The server
+    clock runs UTC+2."""
+    digits = five.index.tz_localize(None) + pd.Timedelta(hours=2)
     index = FXPIG_INSTRUMENTS["US500"]
-    with pytest.raises(ClockError, match="weekend.*utc_offset=2"):
-        hourly_panel(broker, index, utc_offset=1)                                      # read late: Friday close moves
-    with pytest.raises(ClockError, match="roll hour.*utc_offset=2"):
-        hourly_panel(broker, index, utc_offset=3)                                      # read early: the break fills
-    with pytest.raises(ClockError, match="weekend.*utc_offset=2"):
-        hourly_panel(broker, INST, utc_offset=1)                                       # FX read late
-    hourly_panel(broker, index, utc_offset=2)
+    with pytest.raises(ClockError, match=r"weekend.*\+1 h off their timezone label"):
+        hourly_panel(five.set_axis(digits.tz_localize("+01:00")), index)                       # late: Friday close moves
+    with pytest.raises(ClockError, match=r"roll hour.*-1 h off their timezone label"):
+        hourly_panel(five.set_axis(digits.tz_localize("+03:00")), index)                       # early: the break fills
+    with pytest.raises(ClockError, match=r"weekend.*\+2 h off UTC \(naive"):
+        hourly_panel(five.set_axis(digits), INST)                                              # naive server time
+    hourly_panel(five.set_axis(digits.tz_localize("+02:00")), index)
     crypto = synthetic_five_minute("2025-01-05", "2025-01-12", seed=8, crypto=True)
-    hourly_panel(crypto, FXPIG_INSTRUMENTS["BTCUSDT"])                                 # crypto trades the weekend
+    hourly_panel(crypto, FXPIG_INSTRUMENTS["BTCUSDT"])                                         # crypto trades the weekend
 
 
 def test_known_bad_windows_go_in_drops(five):
@@ -80,15 +88,14 @@ def test_known_bad_windows_go_in_drops(five):
     pd.testing.assert_frame_equal(hourly_panel(bad, INST, drops), hourly_panel(five, INST))
 
 
-def test_naive_decision_times_use_the_config_offset(synthetic_panels):
-    utc_engine = VolEngine(VolConfig(symbols=("EURUSD",))).fit(synthetic_panels, as_of=ANCHOR)
-    broker_engine = VolEngine(VolConfig(symbols=("EURUSD",), utc_offset=3)).fit(
-        synthetic_panels, as_of=(ANCHOR + pd.Timedelta(hours=3)).tz_localize(None))
+def test_decision_times_are_read_by_their_timezone(synthetic_panels):
+    config = VolConfig(symbols=("EURUSD",))
+    engine = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR)
+    athens = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR.tz_convert("Europe/Athens"))
     at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
-    a = utc_engine.forecast(synthetic_panels, at=at).frame
-    b = broker_engine.forecast(synthetic_panels, at=(at + pd.Timedelta(hours=3)).tz_localize(None)).frame
-    pd.testing.assert_frame_equal(a, b)
-    assert utc_engine.state.config_hash == broker_engine.state.config_hash        # the offset is not part of a fit
+    frame = engine.forecast(synthetic_panels, at=at).frame
+    pd.testing.assert_frame_equal(athens.forecast(synthetic_panels, at=at.tz_convert("Asia/Tokyo")).frame, frame)
+    pd.testing.assert_frame_equal(engine.forecast(synthetic_panels, at=at.tz_localize(None)).frame, frame)   # naive: UTC
 
 
 def test_a_stopped_feed_raises_but_a_weekend_does_not(synthetic_panels):

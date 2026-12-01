@@ -1,11 +1,11 @@
 """The hourly panel: realised measures per UTC hour from intraday bars, the kept-hour rule and the market clock.
 
 Input: OHLC bars of 5 minutes or finer (finer bars are aggregated to 5 minutes), with ``spread`` and ``volume`` when
-the source has them. Timestamps are bar opens in the source's own time: timezone-aware in any zone, or naive broker
-or system time with ``utc_offset`` (hours ahead of UTC; without it they are read as UTC). Sessions, the trading day
-and the roll hour are ``okmich_quant_core.market_session``'s, the one definition every asset class shares.
+the source has them. Timestamps are bar opens read by their own timezone (any zone; the offset comes from the data);
+naive stamps are taken as UTC. Sessions, the trading day and the roll hour are ``okmich_quant_core.market_session``'s,
+the one definition every asset class shares.
 
-Two checks catch stamps read with the wrong offset and raise ``ClockError``, naming the offset that fits:
+Two checks catch stamps whose timezone is wrong and raise ``ClockError``, naming how far off they run:
 - a non-crypto bar inside the weekend close (Friday 17:00 to Sunday 17:00 New York): stamps read late, on every
   market, or early on FX (it opens at 17:00 Sunday);
 - index and metal bars filling the roll hour (17:00-18:00 New York, the CME daily break) on most trading days: stamps
@@ -39,13 +39,13 @@ __all__ = ["DAY_SHIFT", "FIVE_MIN", "MIN_SUB", "NY", "apply_drops", "clock_array
            "five_minute_returns", "hourly_measures", "hourly_panel", "hourly_panels", "kept_mask", "with_clock"]
 
 
-def apply_drops(five: pd.DataFrame, drops: pd.DataFrame | None, utc_offset: float | None = None) -> pd.DataFrame:
-    """Remove the bars inside each [start, end) window of ``drops`` (columns ``start``, ``end``; read like the bars:
-    timezone-aware as they are, naive with ``utc_offset``)."""
+def apply_drops(five: pd.DataFrame, drops: pd.DataFrame | None) -> pd.DataFrame:
+    """Remove the bars inside each [start, end) window of ``drops`` (columns ``start``, ``end``; read by their timezone
+    like the bars, naive as UTC)."""
     if drops is None or len(drops) == 0:
         return five
-    starts = to_utc(pd.DatetimeIndex(drops["start"]), utc_offset).asi8
-    ends = to_utc(pd.DatetimeIndex(drops["end"]), utc_offset).asi8
+    starts = to_utc(pd.DatetimeIndex(drops["start"])).asi8
+    ends = to_utc(pd.DatetimeIndex(drops["end"])).asi8
     stamps = five.index.asi8
     out = np.zeros(len(five), dtype=bool)
     for a, b in zip(starts, ends):
@@ -159,23 +159,23 @@ def with_clock(bars: pd.DataFrame, instrument: Instrument) -> pd.DataFrame:
 DST_NOTE = "a server on New York time moves its UTC offset at each daylight-saving switch"
 
 
-def _fix(shift: float | None, utc_offset: float | None, aware: bool) -> str:
+def _fix(shift: float | None, aware: bool) -> str:
     if not shift:
         return ""
     if aware:
         return f"; the stamps run {shift:+g} h off their timezone label"
-    return f"; utc_offset={float(utc_offset or 0.0) + shift:g} fits"
+    return f"; the stamps run {shift:+g} h off UTC (naive stamps are taken as UTC: give them their timezone)"
 
 
-def _check_weekend(five: pd.DataFrame, instrument: Instrument, utc_offset: float | None, aware: bool) -> None:
+def _check_weekend(five: pd.DataFrame, instrument: Instrument, aware: bool) -> None:
     if instrument.is_crypto:
         return
     hit = in_weekend(five.index)
     if hit.any():
-        fix = _fix(weekend_offset_hint(five.index), utc_offset, aware)
+        fix = _fix(weekend_offset_hint(five.index), aware)
         raise ClockError(f"{instrument.name}: {int(hit.sum())} bars fall in the weekend close, the first at "
-                         f"{five.index[hit][0]}: the stamps are read with the wrong offset{fix} ({DST_NOTE}; bars of "
-                         "a known bad window go in drops)")
+                         f"{five.index[hit][0]}: the stamps' timezone is wrong{fix} ({DST_NOTE}; bars of a known bad "
+                         "window go in drops)")
 
 
 def _roll_hour_traded(index: pd.DatetimeIndex) -> float:
@@ -189,7 +189,7 @@ def _roll_hour_traded(index: pd.DatetimeIndex) -> float:
     return float((counts >= BREAK_BARS).sum()) / n_days
 
 
-def _check_daily_break(five: pd.DataFrame, instrument: Instrument, utc_offset: float | None, aware: bool) -> None:
+def _check_daily_break(five: pd.DataFrame, instrument: Instrument, aware: bool) -> None:
     if instrument.asset_class not in DAILY_BREAK_CLASSES:
         return
     days = trading_day(five.index)
@@ -200,21 +200,20 @@ def _check_daily_break(five: pd.DataFrame, instrument: Instrument, utc_offset: f
         return
     shifts = np.arange(-6.0, 6.5, 0.5)
     best = min(shifts, key=lambda k: _roll_hour_traded(five.index - pd.to_timedelta(k, unit="h")))
-    fix = _fix(float(best), utc_offset, aware)
+    fix = _fix(float(best), aware)
     raise ClockError(f"{instrument.name}: the roll hour (17:00-18:00 New York, the daily break) trades on {share:.0%} "
-                     f"of trading days: the stamps are read with the wrong offset{fix} ({DST_NOTE})")
+                     f"of trading days: the stamps' timezone is wrong{fix} ({DST_NOTE})")
 
 
-def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame | None = None,
-                 utc_offset: float | None = None) -> pd.DataFrame:
+def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame | None = None) -> pd.DataFrame:
     """The kept hourly bars of one symbol with realised measures and clock fields.
 
-    ``bars``: OHLC (``spread`` and ``volume`` optional) of 5 minutes or finer, indexed by the bar open; naive stamps
-    are read with ``utc_offset`` (hours ahead of UTC), else as UTC. ``drops``: optional [start, end) windows (columns
-    ``start``, ``end``, read like the stamps) of corrupt or spliced data, removed before the hours are formed, so an
-    hour left with fewer than 10 bars is dropped like a thin hour. Bars with a non-finite or non-positive close are
-    invalid values and are removed; prices are never edited. Raises ``PanelError`` when no hour is kept and
-    ``ClockError`` when the stamps are not sorted and unique or are read with the wrong offset (module docstring).
+    ``bars``: OHLC (``spread`` and ``volume`` optional) of 5 minutes or finer, indexed by the bar open and read by the
+    index's timezone (naive: UTC). ``drops``: optional [start, end) windows (columns ``start``, ``end``, read the same
+    way) of corrupt or spliced data, removed before the hours are formed, so an hour left with fewer than 10 bars is
+    dropped like a thin hour. Bars with a non-finite or non-positive close are invalid values and are removed; prices
+    are never edited. Raises ``PanelError`` when no hour is kept and ``ClockError`` when the stamps are not sorted and
+    unique or their timezone is wrong (module docstring).
     """
     missing = [c for c in PRICE_COLUMNS if c not in bars.columns]
     if missing:
@@ -223,21 +222,21 @@ def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame
         raise ClockError(f"{instrument.name}: bars need a DatetimeIndex of bar opens")
     cols = list(PRICE_COLUMNS) + ([SPREAD] if SPREAD in bars.columns else [])
     aware = bars.index.tz is not None
-    frame = bars.loc[:, cols].set_axis(to_utc(bars.index, utc_offset))
+    frame = bars.loc[:, cols].set_axis(to_utc(bars.index))
     if not frame.index.is_monotonic_increasing or frame.index.has_duplicates:
         raise ClockError(f"{instrument.name}: the bar stamps must be sorted and unique")
-    five = five_minute_bars(apply_drops(frame, drops, utc_offset), instrument.name)
+    five = five_minute_bars(apply_drops(frame, drops), instrument.name)
     close = five["close"].to_numpy(dtype=np.float64)
     five = five[np.isfinite(close) & (close > 0)]
     if five.empty:
         raise PanelError(f"{instrument.name}: no valid bars")
-    _check_weekend(five, instrument, utc_offset, aware)
-    _check_daily_break(five, instrument, utc_offset, aware)
+    _check_weekend(five, instrument, aware)
+    _check_daily_break(five, instrument, aware)
     return with_clock(hourly_measures(five), instrument)
 
 
 def hourly_panels(bars: dict[str, pd.DataFrame], instruments: dict[str, Instrument],
-                  drops: dict[str, pd.DataFrame] | None = None, utc_offset: float | None = None) -> dict[str, pd.DataFrame]:
-    """``hourly_panel`` for every symbol of ``bars``, all stamped with the same ``utc_offset``."""
+                  drops: dict[str, pd.DataFrame] | None = None) -> dict[str, pd.DataFrame]:
+    """``hourly_panel`` for every symbol of ``bars``."""
     drops = drops or {}
-    return {s: hourly_panel(f, instruments[s], drops.get(s), utc_offset) for s, f in bars.items()}
+    return {s: hourly_panel(f, instruments[s], drops.get(s)) for s, f in bars.items()}

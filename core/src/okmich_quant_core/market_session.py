@@ -1,10 +1,10 @@
 """The universal market session definition: one trading day, one trading week and the centres' sessions, for every
 asset class and every venue.
 
-Everything here takes and returns UTC. A timezone-aware timestamp in any zone is the instant it names; a naive
-timestamp is broker or system time and is read with ``utc_offset`` (hours ahead of UTC; 0 when not given, i.e. the
-stamps are taken as UTC). The sessions themselves follow the clocks of their centres, daylight saving included, because
-the market does: the 17:00 New York roll is 21:00 UTC in summer and 22:00 UTC in winter.
+Everything here takes and returns UTC. ``to_utc`` reads a source's timestamps by their own timezone: a timezone-aware
+timestamp in any zone is the instant it names, and a naive one is taken as UTC. The sessions themselves follow the
+clocks of their centres, daylight saving included, because the market does: the 17:00 New York roll is 21:00 UTC in
+summer and 22:00 UTC in winter.
 
 - **Trading day:** from 18:00 New York to 17:00 New York the next day, named by the date it ends on. The roll hour,
   17:00-18:00 New York, closes the day; non-crypto markets are closed or thin in it.
@@ -62,19 +62,12 @@ CASH_SESSIONS: dict[Centre, CashSession] = {
 }
 
 
-def to_utc(stamps: pd.DatetimeIndex | pd.Timestamp, utc_offset: float | None = None) -> pd.DatetimeIndex | pd.Timestamp:
-    """UTC (nanoseconds) for timezone-aware stamps in any zone, or for naive broker/system stamps that run
-    ``utc_offset`` hours ahead of UTC (None or 0: they are UTC). An offset with aware stamps is an error: they carry
-    their own."""
+def to_utc(stamps: pd.DatetimeIndex | pd.Timestamp) -> pd.DatetimeIndex | pd.Timestamp:
+    """UTC (nanoseconds) by the stamps' own timezone: timezone-aware stamps in any zone as the instants they name,
+    naive stamps taken as UTC."""
     scalar = isinstance(stamps, pd.Timestamp)
     idx = pd.DatetimeIndex([stamps]) if scalar else pd.DatetimeIndex(stamps)
-    if idx.tz is not None:
-        if utc_offset:
-            raise ValueError("timezone-aware stamps carry their own offset; pass utc_offset only with naive stamps")
-        out = idx.tz_convert("UTC")
-    else:
-        out = (idx - pd.to_timedelta(float(utc_offset or 0.0), unit="h")).tz_localize("UTC")
-    out = out.as_unit("ns")
+    out = (idx.tz_convert("UTC") if idx.tz is not None else idx.tz_localize("UTC")).as_unit("ns")
     return out[0] if scalar else out
 
 
@@ -144,7 +137,7 @@ def cash_open_fraction(index: pd.DatetimeIndex, centre: Centre) -> np.ndarray:
 
 def weekend_offset_hint(index: pd.DatetimeIndex, max_hours: float = 12.0) -> float | None:
     """The shift (hours, in half hours) that would move the most stamps out of the weekend close, if any shift does
-    better than none: a hint for a wrong ``utc_offset``."""
+    better than none: how far stamps with a wrong timezone run off their true time."""
     base = int(in_weekend(index).sum())
     best, best_n = None, base
     for k in np.arange(-max_hours, max_hours + 0.5, 0.5):

@@ -73,7 +73,6 @@ class VolConfig:
     refit_days: int = REFIT_DAYS
     next_bars: NextBars = NextBars.SCHEDULE
     anchor_origin: pd.Timestamp = ANCHOR_ORIGIN       # the refit grid: anchor_origin + k * refit_days
-    utc_offset: float = 0.0                           # hours ahead of UTC of naive times passed to the engine
     max_missing_hours: int = 2                        # scheduled hours a live forecast tolerates without a bar
 
     def __post_init__(self) -> None:
@@ -277,10 +276,10 @@ class VolEngine:
         return state
 
     def _utc(self, ts: pd.Timestamp | str | None) -> pd.Timestamp:
-        """A caller's time in UTC: aware as it is, naive with the config's ``utc_offset``; None is now."""
+        """A caller's time in UTC, read by its timezone (naive: UTC); None is now."""
         if ts is None:
             return pd.Timestamp.now(tz="UTC")
-        return to_utc(pd.Timestamp(ts), self.config.utc_offset if pd.Timestamp(ts).tz is None else None)
+        return to_utc(pd.Timestamp(ts))
 
     def fit(self, panels: Mapping[str, pd.DataFrame], as_of: pd.Timestamp) -> "VolEngine":
         """A new engine with the state fitted on the bars closed by ``as_of`` in the ``train_months`` before it (use
@@ -319,11 +318,11 @@ class VolEngine:
     # -- forecasts ------------------------------------------------------------------------------------------------
     def forecast(self, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp | None = None,
                  closures: Mapping[str, pd.DataFrame] | None = None, emitted: VolForecast | None = None) -> VolForecast:
-        """Forecasts from the latest bar closed by ``at`` (default: the system clock; naive times use the config's
-        ``utc_offset``) for every configured symbol, on the trading schedule less ``closures`` (per symbol, [start, end)
-        windows). ``emitted`` is what an earlier call returned (live: the previous call, or the forecast log after a
-        restart): ``surprise`` then divides by the 1-step forecast actually issued at the previous kept bar; a symbol
-        without that row in ``emitted`` recomputes it from the state live for that bar.
+        """Forecasts from the latest bar closed by ``at`` (default: the system clock; a naive time is taken as UTC) for
+        every configured symbol, on the trading schedule less ``closures`` (per symbol, [start, end) windows).
+        ``emitted`` is what an earlier call returned (live: the previous call, or the forecast log after a restart):
+        ``surprise`` then divides by the 1-step forecast actually issued at the previous kept bar; a symbol without that
+        row in ``emitted`` recomputes it from the state live for that bar.
 
         A symbol that cannot be forecast leaves the result and its error goes in ``failed``: ``StaleDataError`` when more
         than ``max_missing_hours`` scheduled hours have closed since its latest bar (a stopped feed), ``PanelError`` for

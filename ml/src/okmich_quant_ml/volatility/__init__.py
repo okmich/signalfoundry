@@ -5,7 +5,7 @@ promotion spec is ``ideation/vol_forecast_horse_race_promotion.md`` in the lab. 
 foundations and F1 (HAR seasonal).
 
     from okmich_quant_ml.volatility import VolConfig, VolEngine, hourly_panels, FXPIG_INSTRUMENTS
-    panels = hourly_panels(bars, FXPIG_INSTRUMENTS, utc_offset=2)      # broker bars (naive, UTC+2) → hourly bars
+    panels = hourly_panels(bars, FXPIG_INSTRUMENTS)                     # bars stamped with their true timezone
     engine = VolEngine(VolConfig(symbols=("EURUSD", "US500")))
     wf = engine.walk_forward(panels, start=pd.Timestamp("2025-03-03", tz="America/New_York"))
     features = wf.forecasts.features()                                  # join as-of on available_at
