@@ -1,0 +1,223 @@
+"""F2 and F3 on synthetic data (CI): live = walk-forward across refits and α reuse, α as a function of the anchor,
+causality, the state round trip, the calendar rules, the F1 fallback and the refit errors, the default config."""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from okmich_quant_ml.volatility import (CalendarCoverageError, Fallback, ForecasterKind, HolidayDates, Horizon,
+                                        MarketCalendar, PoolError, ReleaseCalendar, VolConfig, VolEngine, VolState)
+
+from .conftest import NY, synthetic_releases
+
+START = pd.Timestamp("2025-03-03", tz=NY)
+ANCHOR = pd.Timestamp("2025-03-31", tz=NY).tz_convert("UTC")          # grid index 1: α reused from 2025-03-03
+H = pd.Timedelta(hours=1)
+POOLED, OWN = ForecasterKind.RIDGE_POOLED, ForecasterKind.RIDGE_OWN
+COMPARED = ["variance", "expected", "rv_star", "surprise", "next_bar", "model"]
+
+
+def ridge_config(fallback: Fallback = Fallback.AUTO) -> VolConfig:
+    """EURUSD on the pooled ridge and BTCUSDT on its own, at 1h and 4h; both symbols form the pool and the basket."""
+    return VolConfig(symbols=("EURUSD", "BTCUSDT"), pool=("EURUSD", "BTCUSDT"), basket=("EURUSD", "BTCUSDT"),
+                     forecaster={"EURUSD": {Horizon.H1: POOLED, Horizon.H4: POOLED},
+                                 "BTCUSDT": {Horizon.H1: OWN, Horizon.H4: OWN}}, fallback=fallback)
+
+
+def _wf(panels: dict, calendar: MarketCalendar, start: pd.Timestamp = START) -> pd.DataFrame:
+    wf = VolEngine(ridge_config()).walk_forward(panels, start, calendar=calendar)
+    return wf.forecasts.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+
+
+@pytest.fixture(scope="module")
+def ridge_wf(synthetic_panels, synthetic_calendar):
+    return VolEngine(ridge_config()).walk_forward(synthetic_panels, START, calendar=synthetic_calendar)
+
+
+def test_ridge_rows_come_from_the_configured_forecasters(ridge_wf):
+    frame = ridge_wf.forecasts.frame
+    models = frame.groupby(["symbol", "horizon"])["model"].unique().map(lambda m: tuple(sorted(m)))
+    assert models[("EURUSD", "h1")] == ("ridge_pooled",) and models[("BTCUSDT", "h4")] == ("ridge_own",)
+    assert models[("EURUSD", "day")] == ("har_seasonal",)
+    assert (frame["reason"] == "").all()
+    alphas = {st.anchor: st.pooled.alphas() for st in ridge_wf.states}
+    assert alphas[ANCHOR] == alphas[START.tz_convert("UTC")]                          # reused within the cycle
+    assert all(st.own["BTCUSDT"].smear.keys() == {"BTCUSDT"} for st in ridge_wf.states)
+    assert all(set(st.pooled.smear) == {"EURUSD", "BTCUSDT"} for st in ridge_wf.states)
+
+
+def test_ridge_live_equals_walk_forward(synthetic_panels, synthetic_calendar, ridge_wf, tmp_path):
+    """A live loop that refits when due (a retune anchor, then an α reuse), saves and reloads, with bars still forming
+    and the previous result as ``emitted``, equals walk-forward on every bar."""
+    wf = ridge_wf.forecasts.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+    config = ridge_config()
+    engine, last = VolEngine(config), None
+    times = [pd.Timestamp("2025-03-28 15:20", tz="UTC")] + [ANCHOR + k * pd.Timedelta(minutes=30) for k in range(4)]
+    times += [pd.Timestamp("2025-04-15 08:30", tz="UTC"), pd.Timestamp("2025-05-27 13:00", tz="UTC")]
+    for at in times:
+        if (a := engine.due_anchor(at)) is not None:
+            engine = engine.fit(synthetic_panels, as_of=a, calendar=synthetic_calendar)
+            engine.save(tmp_path)
+            engine = VolEngine.load(config, tmp_path)
+        forming = {s: p[p.index < at] for s, p in synthetic_panels.items()}
+        live = engine.forecast(forming, at=at, calendar=synthetic_calendar, emitted=last)
+        frame = live.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+        assert len(frame) == 2 * 3 and not live.failed
+        pd.testing.assert_frame_equal(frame[COMPARED], wf.loc[frame.index, COMPARED], rtol=1e-12, atol=0)
+        last = live
+
+
+def test_alpha_is_a_function_of_the_anchor(synthetic_panels, synthetic_calendar, ridge_wf):
+    """A run starting mid-cycle tunes again at the cycle's first anchor, so its α and forecasts equal a run from the
+    cycle start."""
+    later = pd.Timestamp("2025-04-28", tz=NY)
+    mid = VolEngine(ridge_config()).walk_forward(synthetic_panels, later, calendar=synthetic_calendar)
+    full = {st.anchor: st for st in ridge_wf.states}
+    for st in mid.states:
+        assert st.pooled.alphas() == full[st.anchor].pooled.alphas()
+        assert st.own["BTCUSDT"].alphas() == full[st.anchor].own["BTCUSDT"].alphas()
+        np.testing.assert_allclose(st.pooled.coef, full[st.anchor].pooled.coef, rtol=1e-12)
+    a = mid.forecasts.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+    b = ridge_wf.forecasts.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+    pd.testing.assert_frame_equal(a[COMPARED], b.loc[a.index, COMPARED], rtol=1e-12, atol=0)
+
+
+def test_ridge_prefix_invariance_and_future_perturbation(synthetic_panels, synthetic_calendar, ridge_wf):
+    full = ridge_wf.forecasts.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+    t = pd.Timestamp("2025-05-14 10:00", tz="UTC")
+    cut = _wf({s: p[p.index <= t] for s, p in synthetic_panels.items()}, synthetic_calendar)
+    common = cut.index.intersection(full.index)
+    assert len(common) > 1000
+    pd.testing.assert_frame_equal(cut.loc[common, COMPARED], full.loc[common, COMPARED], rtol=1e-12, atol=0)
+    changed = {}
+    for s, p in synthetic_panels.items():
+        q = p.copy()
+        later = q.index > t
+        for col in ("rv", "rs_neg", "rs_pos", "bpv", "rq", "parkinson"):
+            q.loc[later, col] = q.loc[later, col] * 7.0
+        changed[s] = q
+    moved = _wf(changed, synthetic_calendar)
+    past = full.index[full.index.get_level_values("bar") <= t]
+    pd.testing.assert_frame_equal(moved.loc[past, COMPARED], full.loc[past, COMPARED], rtol=1e-12, atol=0)
+
+
+def test_ridge_state_round_trip(synthetic_panels, synthetic_calendar, tmp_path):
+    config = ridge_config()
+    engine = VolEngine(config).fit(synthetic_panels, as_of=START.tz_convert("UTC"), calendar=synthetic_calendar)
+    engine = engine.fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
+    path = engine.save(tmp_path)
+    assert not list(path.glob("*.pkl"))
+    loaded = VolState.load(path)
+    st = engine.state
+    assert loaded.coverage_end == st.coverage_end and loaded.refit_index == st.refit_index == 1
+    assert list(loaded.basket_profiles) == list(st.basket_profiles)
+    for a, b in ((st.pooled, loaded.pooled), (st.own["BTCUSDT"], loaded.own["BTCUSDT"])):
+        assert a.columns == b.columns and a.alphas() == b.alphas()
+        np.testing.assert_array_equal(a.coef, b.coef)
+        assert all(np.array_equal(a.smear[s], b.smear[s]) for s in a.smear)
+    at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    before = engine.forecast(synthetic_panels, at=at, calendar=synthetic_calendar).frame
+    after = VolEngine.load(config, tmp_path).forecast(synthetic_panels, at=at, calendar=synthetic_calendar).frame
+    pd.testing.assert_frame_equal(before, after)
+
+
+@pytest.fixture(scope="module")
+def fitted(synthetic_panels, synthetic_calendar):
+    return VolEngine(ridge_config()).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
+
+
+def _ridge_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame[frame["horizon"].isin(["h1", "h4"])]
+
+
+def test_short_calendar_falls_back_to_f1_or_raises(synthetic_panels, synthetic_calendar, fitted):
+    at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    events = synthetic_releases("2023-01", "2025-03")                    # coverage ends 2025-04-01
+    short = MarketCalendar(holidays=synthetic_calendar.holidays,
+                           releases=ReleaseCalendar(events, frozenset(pd.period_range("2023-01", "2025-03", freq="M"))))
+    frame = fitted.forecast(synthetic_panels, at=at, calendar=short).frame
+    rows = _ridge_rows(frame)
+    assert (rows["model"] == "har_seasonal").all() and rows["reason"].str.contains("covers until").all()
+    f1 = VolEngine(VolConfig(symbols=("EURUSD", "BTCUSDT"))).fit(synthetic_panels, as_of=ANCHOR)
+    plain = f1.forecast(synthetic_panels, at=at).frame
+    np.testing.assert_allclose(rows["variance"].to_numpy(), _ridge_rows(plain)["variance"].to_numpy(), rtol=1e-12)
+    strict = VolEngine(ridge_config(Fallback.RAISE), fitted.state)
+    with pytest.raises(CalendarCoverageError):
+        strict.forecast(synthetic_panels, at=at, calendar=short)
+
+
+def test_an_unfetched_month_falls_back(synthetic_panels, synthetic_calendar, fitted):
+    at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    months = frozenset(m for m in pd.period_range("2023-01", "2026-12", freq="M") if str(m) != "2025-04")
+    hole = MarketCalendar(holidays=synthetic_calendar.holidays,
+                          releases=ReleaseCalendar(synthetic_calendar.releases.events, months))
+    rows = _ridge_rows(fitted.forecast(synthetic_panels, at=at, calendar=hole).frame)
+    assert (rows["model"] == "har_seasonal").all() and rows["reason"].str.contains("not fetched for").all()
+
+
+def test_a_missing_basket_panel_falls_back(synthetic_panels, synthetic_calendar, fitted):
+    at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    result = fitted.forecast({"EURUSD": synthetic_panels["EURUSD"]}, at=at, calendar=synthetic_calendar)
+    rows = _ridge_rows(result.frame)
+    assert set(result.failed) == {"BTCUSDT"} and set(rows["symbol"]) == {"EURUSD"}
+    assert (rows["model"] == "har_seasonal").all() and rows["reason"].str.contains("basket panels").all()
+    strict = VolEngine(ridge_config(Fallback.RAISE), fitted.state)
+    with pytest.raises(PoolError):
+        strict.forecast({"EURUSD": synthetic_panels["EURUSD"]}, at=at, calendar=synthetic_calendar)
+
+
+def test_a_symbol_without_a_ridge_fit_falls_back(synthetic_panels, synthetic_calendar):
+    btc = synthetic_panels["BTCUSDT"]                     # exactly 4 weeks: enough for F1, not for a ridge window
+    panels = {"EURUSD": synthetic_panels["EURUSD"], "BTCUSDT": btc[btc.index >= ANCHOR - pd.Timedelta(days=28)]}
+    engine = VolEngine(ridge_config()).fit(panels, as_of=ANCHOR, calendar=synthetic_calendar)
+    assert "BTCUSDT" not in engine.state.own and "BTCUSDT" in engine.state.ridge_skipped
+    # BTCUSDT was EURUSD's only other basket symbol: the cross-asset input is missing on every row, no fit row is
+    # complete, so the pooled fit is skipped too (the study drops incomplete fit rows)
+    assert engine.state.pooled is None and "finite ridge fit rows" in engine.state.ridge_skipped["pooled"]
+    rows = _ridge_rows(engine.forecast(panels, at=pd.Timestamp("2025-04-15 08:30", tz="UTC"),
+                                       calendar=synthetic_calendar).frame)
+    assert (rows["model"] == "har_seasonal").all()
+    assert rows.loc[rows["symbol"] == "BTCUSDT", "reason"].str.contains("no F3 fit").all()
+    assert rows.loc[rows["symbol"] == "EURUSD", "reason"].str.contains("no F2 fit").all()
+
+
+def test_a_refit_needs_the_calendar_and_the_basket(synthetic_panels, synthetic_calendar):
+    with pytest.raises(CalendarCoverageError):
+        VolEngine(ridge_config()).fit(synthetic_panels, as_of=ANCHOR)
+    with pytest.raises(PoolError):
+        VolEngine(ridge_config()).fit({"EURUSD": synthetic_panels["EURUSD"]}, as_of=ANCHOR,
+                                      calendar=synthetic_calendar)
+
+
+def test_release_calendar_rules():
+    ff = synthetic_releases("2025-01", "2025-12")
+    shutdown, unfetched = pd.Period("2025-10", freq="M"), pd.Period("2025-06", freq="M")
+    month = np.asarray(pd.DatetimeIndex(ff["timestamp_utc"]).tz_convert(NY).tz_localize(None).to_period("M"))
+    central_banks = ff["event_name"].isin(["EU_ECB_RATE_DECISION", "UK_BOE_RATE_DECISION"]).to_numpy()
+    ff = ff[((month != shutdown) | central_banks) & (month != unfetched)]   # the shutdown kept only central banks
+    agency = synthetic_releases("2025-01", "2026-06").query("event_name == 'US_CPI'")
+    cal = ReleaseCalendar.from_files(ff, agency)
+    assert shutdown in cal.fetched_months and unfetched not in cal.fetched_months
+    cal.check(pd.Timestamp("2025-10-02", tz="UTC"), pd.Timestamp("2025-10-31", tz="UTC"))     # the shutdown passes
+    with pytest.raises(CalendarCoverageError, match="not fetched"):
+        cal.check(pd.Timestamp("2025-05-20", tz="UTC"), pd.Timestamp("2025-06-02", tz="UTC"))
+    assert cal.coverage_end == pd.Timestamp("2026-01-01", tz=NY).tz_convert("UTC")    # last month with all five
+    with pytest.raises(CalendarCoverageError, match="covers until"):
+        cal.check(pd.Timestamp("2025-12-20", tz="UTC"), pd.Timestamp("2026-01-02", tz="UTC"))
+    hol = HolidayDates.standard(2024, 2026)
+    flags = hol.flags(np.array(["2025-12-25", "2025-08-25", "2025-05-06", "NaT"], dtype="datetime64[ns]"))
+    np.testing.assert_array_equal(flags[:3], [[1, 1, 0], [0, 1, 0], [0, 0, 1]])           # Christmas, UK bank, Japan
+    assert np.isnan(flags[3]).all()
+    with pytest.raises(CalendarCoverageError):
+        hol.flags(np.array(["2027-01-04"], dtype="datetime64[ns]"))
+
+
+def test_the_default_config():
+    config = VolConfig.default(["EURUSD", "BTCUSDT", "US500"])
+    assert config.forecaster["EURUSD"][Horizon.H1] is POOLED and config.forecaster["US500"][Horizon.H4] is POOLED
+    assert config.forecaster["BTCUSDT"][Horizon.H1] is OWN
+    assert all(config.forecaster[s][Horizon.DAY] is ForecasterKind.HAR_SEASONAL for s in config.symbols)
+    outside = VolConfig.default(["EURUSD"], pool=("GBPUSD",))
+    assert outside.forecaster["EURUSD"][Horizon.H1] is OWN
+    assert config.digest() != VolConfig(symbols=config.symbols).digest()

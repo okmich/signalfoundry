@@ -1,14 +1,16 @@
 """``VolState``: everything one refit learned, saved as ``state.json`` + ``arrays.npz`` (no pickle), schema-versioned.
 
+A state holds, per configured symbol, the instrument, profile, floors and F1; the profile of every factor-basket
+symbol the cross-asset input reads; F3 per symbol and F2 (pooled) with their smears; and the calendar coverage end it
+was fitted with. ``skipped`` names each configured symbol the refit could not fit and why (no panel, under 4 weeks of
+training bars, flat prices), ``ridge_skipped`` each ridge model it could not fit; the other fits are unaffected.
+
 ``save`` writes ``<dir>/<anchor>/`` and keeps earlier anchors, so any past week can be replayed with the state that was
 live then. A snapshot is written into a hidden temporary folder and renamed into place once both files are on disk, so
 a reader sees a complete snapshot or none. A re-save of an anchor publishes a new version beside the existing one
 (``<anchor>.1``, ``<anchor>.2``, ...) and only then removes the superseded one, so the anchor stays loadable at every
 moment; readers take the newest complete version of each anchor. An interrupted save leaves every earlier snapshot
 loadable.
-
-``skipped`` names each configured symbol the refit could not fit and why (no panel, under 4 weeks of training bars,
-flat prices); the other symbols' fits are unaffected.
 """
 from __future__ import annotations
 
@@ -25,28 +27,35 @@ import numpy as np
 import pandas as pd
 
 from okmich_quant_ml.volatility.errors import StateVersionError
-from okmich_quant_ml.volatility.forecasters import HarFit, Horizon, SymbolFit
+from okmich_quant_ml.volatility.forecasters import HarFit, Horizon, RidgeModel, SymbolFit
 from okmich_quant_ml.volatility.instruments import Instrument
 from okmich_quant_ml.volatility.profile import SeasonalProfile
 
-SCHEMA_VERSION = "1.1"
+SCHEMA_VERSION = "1.2"
 STATE_FILE, ARRAYS_FILE = "state.json", "arrays.npz"
 SNAPSHOT_FORMAT = "%Y%m%dT%H%MZ"
+RIDGE_ARRAYS = ("x_mean", "x_scale", "y_mean", "y_scale", "coef", "intercept", "alpha")
+POOLED = "pooled"                    # the key of the pooled model in ``ridge_skipped``
 
 
 @dataclass(frozen=True)
 class VolState:
     anchor: pd.Timestamp
     train_start: pd.Timestamp
-    refit_index: int
+    refit_index: int                                               # position of the anchor on the refit grid
     config_hash: str
     fits: Mapping[str, SymbolFit] = field(default_factory=dict)
     code_version: str = ""
     skipped: Mapping[str, str] = field(default_factory=dict)       # symbol -> why the refit holds no fit for it
+    basket_profiles: Mapping[str, SeasonalProfile] = field(default_factory=dict)
+    own: Mapping[str, RidgeModel] = field(default_factory=dict)    # F3 per symbol
+    pooled: RidgeModel | None = None                               # F2
+    ridge_skipped: Mapping[str, str] = field(default_factory=dict)  # symbol (F3) or POOLED -> why
+    coverage_end: pd.Timestamp | None = None                       # the release calendar's, at the refit
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "fits", MappingProxyType(dict(self.fits)))
-        object.__setattr__(self, "skipped", MappingProxyType(dict(self.skipped)))
+        for name in ("fits", "skipped", "basket_profiles", "own", "ridge_skipped"):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
     def save(self, directory: Path) -> Path:
         root = Path(directory)
@@ -62,10 +71,16 @@ class VolState:
                 har[str(hz)] = {"smear": fit.smear}
             symbols[s] = {"instrument": f.instrument.to_record(), "floor_raw": f.floor_raw,
                           "floor_star": f.floor_star, "har": har}
+        for b, profile in self.basket_profiles.items():
+            arrays.update(profile.to_arrays(prefix=f"basket/{b}/"))
+        ridge = {"own": {s: _ridge_to(m, f"ridge/own/{s}/", arrays) for s, m in self.own.items()},
+                 POOLED: None if self.pooled is None else _ridge_to(self.pooled, "ridge/pooled/", arrays)}
         header = {"schema_version": SCHEMA_VERSION, "code_version": self.code_version,
                   "anchor": self.anchor.isoformat(), "train_start": self.train_start.isoformat(),
                   "refit_index": self.refit_index, "config_hash": self.config_hash, "symbols": symbols,
-                  "skipped": dict(self.skipped)}
+                  "skipped": dict(self.skipped), "basket": list(self.basket_profiles), "ridge": ridge,
+                  "ridge_skipped": dict(self.ridge_skipped),
+                  "coverage_end": None if self.coverage_end is None else self.coverage_end.isoformat()}
         existing = [p for p in root.iterdir() if p.is_dir() and _snapshot_key(p.name, name) is not None]
         version = 1 + max(_snapshot_key(p.name, name) for p in existing) if existing else 0
         tmp = root / f".{name}.{uuid.uuid4().hex}.tmp"
@@ -100,8 +115,27 @@ class VolState:
                    for hz, m in meta["har"].items()}
             fits[s] = SymbolFit(s, Instrument.from_record(meta["instrument"]), profile, float(meta["floor_raw"]),
                                 float(meta["floor_star"]), har)
+        basket = {b: SeasonalProfile.from_arrays(arrays, prefix=f"basket/{b}/") for b in header.get("basket", [])}
+        ridge = header.get("ridge", {"own": {}, POOLED: None})
+        own = {s: _ridge_from(meta, f"ridge/own/{s}/", arrays) for s, meta in ridge["own"].items()}
+        pooled = None if ridge[POOLED] is None else _ridge_from(ridge[POOLED], "ridge/pooled/", arrays)
+        end = header.get("coverage_end")
         return cls(pd.Timestamp(header["anchor"]), pd.Timestamp(header["train_start"]), int(header["refit_index"]),
-                   header["config_hash"], fits, header.get("code_version", ""), header.get("skipped", {}))
+                   header["config_hash"], fits, header.get("code_version", ""), header.get("skipped", {}), basket, own,
+                   pooled, header.get("ridge_skipped", {}), None if end is None else pd.Timestamp(end))
+
+
+def _ridge_to(model: RidgeModel, prefix: str, arrays: dict[str, np.ndarray]) -> dict:
+    for name in RIDGE_ARRAYS:
+        arrays[f"{prefix}{name}"] = getattr(model, name)
+    for s, smear in model.smear.items():
+        arrays[f"{prefix}smear/{s}"] = smear
+    return {"columns": list(model.columns), "smear": sorted(model.smear)}
+
+
+def _ridge_from(meta: dict, prefix: str, arrays: dict[str, np.ndarray]) -> RidgeModel:
+    return RidgeModel(tuple(meta["columns"]), *(arrays[f"{prefix}{name}"] for name in RIDGE_ARRAYS),
+                      smear={s: arrays[f"{prefix}smear/{s}"] for s in meta["smear"]})
 
 
 def _snapshot_key(folder: str, anchor: str | None = None) -> int | None:

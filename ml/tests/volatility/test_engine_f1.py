@@ -81,8 +81,11 @@ def test_state_round_trip_is_exact(synthetic_panels, tmp_path):
 def test_config_validation():
     with pytest.raises(ValueError):
         VolConfig(symbols=("NOPE",))
-    with pytest.raises(NotImplementedError):
-        VolConfig(symbols=("EURUSD",), forecaster={"EURUSD": {Horizon.H1: ForecasterKind.RIDGE_POOLED}})
+    with pytest.raises(ValueError, match="in the pool"):
+        VolConfig(symbols=("EURUSD",), pool=("GBPUSD",),
+                  forecaster={"EURUSD": {Horizon.H1: ForecasterKind.RIDGE_POOLED}})
+    with pytest.raises(ValueError, match="retune_every"):
+        VolConfig(symbols=("EURUSD",), retune_every=0)
     config = VolConfig(symbols=("EURUSD",))
     assert config.forecaster["EURUSD"][Horizon.DAY] is ForecasterKind.HAR_SEASONAL
     with pytest.raises(TypeError):

@@ -1,8 +1,9 @@
 """``VolConfig`` and ``VolEngine``: one engine and one code path for research and live.
 
 ``fit`` learns a frozen ``VolState`` at a refit anchor; ``forecast`` reads it; ``walk_forward`` is the same calls in a
-loop over the refit grid and the only research entry point. This build stage carries F1 (HAR seasonal); the ridge
-forecasters and the books are added by later build steps of the promotion spec.
+loop over the refit grid and the only research entry point. This build stage carries the forecasters: F1 (HAR
+seasonal), F2 (ridge on B3, pooled over the pool symbols) and F3 (ridge on B3, own symbol); the books arrive with a
+later build step of the promotion spec.
 
 Time contract (spec §4.7):
 - A bar is stamped at its open and closes an hour later. ``fit(as_of)`` reads only bars closed by ``as_of``, and
@@ -13,10 +14,17 @@ Time contract (spec §4.7):
 - ``fit`` keeps the two latest anchors among the held states and the new fit: a fit after the held state makes that
   state the previous one, a fit at a held anchor replaces it, and a fit between the two held anchors replaces the
   previous state. A fit before the previous state raises ``ValueError``.
-- One symbol never stops the others. A refit records each symbol it cannot fit, and why, in ``VolState.skipped``;
-  ``fit`` raises ``PanelError`` only when no symbol can be fitted. ``forecast`` returns the symbols it could forecast
-  and puts each other symbol's error in ``VolForecast.failed``; it raises (the first symbol's error) only when no
-  symbol could be forecast.
+- One symbol never stops the others. A refit records each symbol it cannot fit, and why, in ``VolState.skipped``
+  (``ridge_skipped`` for the ridge models); ``fit`` raises ``PanelError`` only when no symbol can be fitted.
+  ``forecast`` returns the symbols it could forecast and puts each other symbol's error in ``VolForecast.failed``; it
+  raises (the first symbol's error) only when no symbol could be forecast.
+- Ridge α (spec §3.4) is tuned at every ``retune_every``-th anchor of the grid and reused until the next: from a held
+  state of the same cycle, else tuned again at the cycle's first anchor, so the α of an anchor never depends on where a
+  run started (live = walk-forward).
+- A ridge forecast needs the calendar's holidays and releases, covering its inputs (``CalendarCoverageError``), and the
+  factor basket's panels (``PoolError``). With ``Fallback.AUTO`` either failure, or a ridge model the refit could not
+  fit, gives the F1 forecast for that symbol and horizon, with ``model`` and ``reason`` saying so; ``Fallback.RAISE``
+  fails the symbol instead. A refit raises both errors: it is an operator action.
 - ``surprise`` at t is RV_t over the 1-step forecast actually emitted at the previous kept bar, and only when that
   forecast was for t (``next_bar``: under ``NextBars.SCHEDULE`` the next scheduled bar, which a gap can make another
   bar). Live passes the previous call's result as ``emitted``, so a closure added afterwards cannot rewrite it; without
@@ -31,7 +39,7 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -40,17 +48,25 @@ import numpy as np
 import pandas as pd
 
 from okmich_quant_core.market_session import to_utc
-from okmich_quant_ml.volatility.errors import PanelError, StaleDataError, StaleStateError, StateMismatchError, VolError
-from okmich_quant_ml.volatility.forecasters import (MIN_TRAIN_WEEKS, Horizon, SymbolFit, deseasonalised, fit_symbol,
-                                                    forward_sum, predict_linear)
-from okmich_quant_ml.volatility.instruments import FXPIG_INSTRUMENTS, Instrument
+from okmich_quant_ml.volatility.calendar import NO_CALENDAR, HolidayDates, MarketCalendar, ReleaseCalendar
+from okmich_quant_ml.volatility.errors import (CalendarCoverageError, PanelError, PoolError, StaleDataError,
+                                               StaleStateError, StateMismatchError, VolError)
+from okmich_quant_ml.volatility.forecasters import (MIN_TRAIN_WEEKS, RIDGE_HORIZONS, Horizon, RidgeModel, SymbolFit,
+                                                    calibration, deseasonalised, fit_ridge, fit_symbol, forward_sum,
+                                                    predict_linear, with_smear)
+from okmich_quant_ml.volatility.inputs import (B3_COLUMNS, CLASS_COLUMNS, CROSS_SPAN, NO_BAR, CrossFactor, b3_matrix,
+                                               basket_star, class_dummies, cross_factor_series, next_rows, ridge_rows)
+from okmich_quant_ml.volatility.instruments import FXPIG_BASKET, FXPIG_INSTRUMENTS, FXPIG_POOL, Instrument
+from okmich_quant_ml.volatility.profile import SeasonalProfile
 from okmich_quant_ml.volatility.schedule import (ANCHOR_ORIGIN, HOUR, REFIT_DAYS, TRAIN_MONTHS, NextBars, ScheduleGrid,
-                                                 anchors, due_anchor, previous_anchor, train_start)
-from okmich_quant_ml.volatility.state import VolState, saved_states
+                                                 anchors, due_anchor, grid_anchor, grid_index, previous_anchor,
+                                                 train_start)
+from okmich_quant_ml.volatility.state import POOLED, VolState, saved_states
 
 MAX_STATE_AGE = pd.Timedelta(days=56)
-NO_BAR = np.iinfo(np.int64).min
-FORECAST_COLUMNS = ["symbol", "bar", "horizon", "variance", "vol", "expected", "rv_star", "surprise", "model",
+RETUNE_EVERY = 3
+STAR_HISTORY = pd.Timedelta(days=14)              # basket history read before a refit's training window
+FORECAST_COLUMNS = ["symbol", "bar", "horizon", "variance", "vol", "expected", "rv_star", "surprise", "model", "reason",
                     "available_at", "next_bar"]
 
 
@@ -60,7 +76,12 @@ class ForecasterKind(enum.StrEnum):
     RIDGE_OWN = "ridge_own"
 
 
-BUILT = frozenset({ForecasterKind.HAR_SEASONAL})
+RIDGE_KINDS = frozenset({ForecasterKind.RIDGE_POOLED, ForecasterKind.RIDGE_OWN})
+
+
+class Fallback(enum.StrEnum):
+    RAISE = "raise"
+    AUTO = "auto"                                 # fall back to HAR seasonal
 
 
 @dataclass(frozen=True)
@@ -69,11 +90,15 @@ class VolConfig:
     forecaster: Mapping[str, Mapping[Horizon, ForecasterKind]] = field(default_factory=dict)
     instruments: Mapping[str, Instrument] = field(default_factory=lambda: FXPIG_INSTRUMENTS)
     horizons: tuple[Horizon, ...] = (Horizon.H1, Horizon.H4, Horizon.DAY)
+    pool: tuple[str, ...] = FXPIG_POOL               # the pooled fit (F2)
+    basket: tuple[str, ...] = FXPIG_BASKET           # the cross-asset factor (B3, F2 and F3)
     train_months: int = TRAIN_MONTHS
     refit_days: int = REFIT_DAYS
+    retune_every: int = RETUNE_EVERY
     next_bars: NextBars = NextBars.SCHEDULE
     anchor_origin: pd.Timestamp = ANCHOR_ORIGIN       # the refit grid: anchor_origin + k * refit_days
     max_missing_hours: int = 2                        # scheduled hours a live forecast tolerates without a bar
+    fallback: Fallback = Fallback.AUTO
 
     def __post_init__(self) -> None:
         if not self.symbols or len(set(self.symbols)) != len(self.symbols):
@@ -83,37 +108,77 @@ class VolConfig:
             raise ValueError(f"no Instrument for {missing}")
         if not self.horizons or any(not isinstance(h, Horizon) for h in self.horizons):
             raise ValueError("horizons must be Horizon members")
-        if self.train_months < 1 or self.refit_days < 1:
-            raise ValueError("train_months and refit_days must be positive")
-        if not isinstance(self.next_bars, NextBars):
-            raise ValueError("next_bars must be a NextBars member")
+        if self.train_months < 1 or self.refit_days < 1 or self.retune_every < 1:
+            raise ValueError("train_months, refit_days and retune_every must be positive")
+        if not isinstance(self.next_bars, NextBars) or not isinstance(self.fallback, Fallback):
+            raise ValueError("next_bars and fallback must be NextBars and Fallback members")
         if self.anchor_origin.tz is None:
             raise ValueError("anchor_origin must be timezone-aware")
         if self.max_missing_hours < 0:
             raise ValueError("max_missing_hours must be non-negative")
+        object.__setattr__(self, "pool", tuple(self.pool))
+        object.__setattr__(self, "basket", tuple(self.basket))
         chosen = {s: {h: ForecasterKind(k) for h, k in self.forecaster.get(s, {}).items()} for s in self.symbols}
         for s, by_h in chosen.items():
             for h in self.horizons:
                 by_h.setdefault(h, ForecasterKind.HAR_SEASONAL)
-            unbuilt = {k for k in by_h.values() if k not in BUILT}
-            if unbuilt:
-                raise NotImplementedError(f"{s}: {sorted(unbuilt)} arrive with build step 3 of the promotion")
+            if ForecasterKind.RIDGE_POOLED in by_h.values() and s not in self.pool:
+                raise ValueError(f"{s}: the pooled ridge (F2) needs the symbol in the pool")
         object.__setattr__(self, "forecaster", MappingProxyType({s: MappingProxyType(v) for s, v in chosen.items()}))
+        if self.uses_ridge:
+            for name, group in (("pool", self.pool), ("basket", self.basket)):
+                if len(set(group)) != len(group) or any(s not in self.instruments for s in group):
+                    raise ValueError(f"the {name} must be distinct symbols with an Instrument each")
         object.__setattr__(self, "instruments", MappingProxyType(dict(self.instruments)))
+
+    @classmethod
+    def default(cls, symbols: Iterable[str], **kwargs) -> "VolConfig":
+        """The spec's default use (§4.2, §7): ridge at 1h and 4h, F2 on the non-crypto pool symbols and F3 on crypto
+        and on symbols outside the pool; F1 next day. A symbol whose ridge model cannot be fitted yet (under 4 weeks of
+        bars) gets F1 under ``Fallback.AUTO``."""
+        symbols = tuple(symbols)
+        instruments = kwargs.get("instruments", FXPIG_INSTRUMENTS)
+        pool = tuple(kwargs.get("pool", FXPIG_POOL))
+        forecaster = {}
+        for s in symbols:
+            kind = (ForecasterKind.RIDGE_OWN if instruments[s].is_crypto or s not in pool
+                    else ForecasterKind.RIDGE_POOLED)
+            forecaster[s] = {Horizon.H1: kind, Horizon.H4: kind, Horizon.DAY: ForecasterKind.HAR_SEASONAL}
+        return cls(symbols=symbols, forecaster=forecaster, **kwargs)
+
+    def ridge_kinds(self, symbol: str) -> dict[Horizon, ForecasterKind]:
+        """The symbol's horizons that use a ridge forecaster."""
+        return {h: k for h, k in self.forecaster[symbol].items() if k in RIDGE_KINDS}
+
+    @property
+    def uses_ridge(self) -> bool:
+        return any(self.ridge_kinds(s) for s in self.symbols)
+
+    @property
+    def uses_pooled(self) -> bool:
+        return any(ForecasterKind.RIDGE_POOLED in self.forecaster[s].values() for s in self.symbols)
+
+    @property
+    def own_symbols(self) -> tuple[str, ...]:
+        return tuple(s for s in self.symbols if ForecasterKind.RIDGE_OWN in self.forecaster[s].values())
 
     def digest(self) -> str:
         """Hash of every setting a fitted state depends on, the instrument definitions included."""
+        named = set(self.symbols) | (set(self.pool) | set(self.basket) if self.uses_ridge else set())
         payload = {"symbols": list(self.symbols), "horizons": [str(h) for h in self.horizons],
                    "forecaster": {s: {str(h): str(k) for h, k in v.items()} for s, v in self.forecaster.items()},
-                   "instruments": {s: self.instruments[s].to_record() for s in self.symbols},
+                   "instruments": {s: self.instruments[s].to_record() for s in sorted(named)},
                    "train_months": self.train_months, "refit_days": self.refit_days,
                    "anchor_origin": self.anchor_origin.tz_convert("UTC").isoformat()}
+        if self.uses_ridge:
+            payload |= {"pool": list(self.pool), "basket": list(self.basket), "retune_every": self.retune_every}
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
 class VolForecast:
-    """One row per symbol × bar × horizon (spec §4.5); ``walk_forward`` adds ``realised`` (V_{t,h}). ``failed`` maps
+    """One row per symbol × bar × horizon (spec §4.5); ``walk_forward`` adds ``realised`` (V_{t,h}). ``model`` is the
+    forecaster that produced the row and ``reason`` why it is not the configured one (empty otherwise). ``failed`` maps
     each configured symbol without rows to the error that stopped it (``StaleDataError`` for a stopped feed,
     ``PanelError`` for no panel, no closed bar or no fit, ...)."""
 
@@ -144,8 +209,19 @@ class WalkForward:
 
 
 @dataclass(frozen=True)
+class _Ridge:
+    """What a block needs to forecast some horizons with ridge."""
+
+    state: VolState
+    kinds: Mapping[Horizon, ForecasterKind]
+    holidays: HolidayDates
+    releases: ReleaseCalendar
+    cross: CrossFactor
+
+
+@dataclass(frozen=True)
 class _Block:
-    """Forecasts for the contiguous panel rows ``positions`` from one fit."""
+    """Forecasts for the contiguous panel rows ``positions`` from one state."""
 
     positions: np.ndarray
     bars: pd.DatetimeIndex
@@ -155,15 +231,27 @@ class _Block:
     rv_star: np.ndarray
     rv: np.ndarray
     target: np.ndarray               # the bar each 1-step forecast is for (UTC ns; NO_BAR when unknown)
+    model: dict[Horizon, str]
+    reason: dict[Horizon, str]
+
+
+def _next_opens(idx: pd.DatetimeIndex, rows: np.ndarray, bars: pd.DatetimeIndex, mode: NextBars,
+                grid: ScheduleGrid | None, k: int) -> np.ndarray:
+    """(len(rows), k) opens of the next k bars after each row: scheduled bars, or the next rows of ``idx``."""
+    if mode is NextBars.SCHEDULE:
+        return grid.next_opens(bars, k)
+    return next_rows(idx, k)[rows]
 
 
 def _block(panel: pd.DataFrame, inst: Instrument, fit: SymbolFit, p0: int, p1: int, horizons: tuple[Horizon, ...],
-           mode: NextBars, grid: ScheduleGrid | None, with_realised: bool) -> _Block:
-    """Forecasts for panel rows [p0, p1) from ``fit``; the HAR inputs read the week of rows before p0."""
-    week = inst.bars_per_week
+           mode: NextBars, grid: ScheduleGrid | None, with_realised: bool, ridge: _Ridge | None = None,
+           reason: Mapping[Horizon, str] | None = None) -> _Block:
+    """Forecasts for panel rows [p0, p1); the inputs read the week of rows before p0. F1 for every horizon, replaced by
+    ridge on the horizons ``ridge`` names."""
+    week, day = inst.bars_per_week, inst.bars_per_day
     h_max = max(h.bars(inst) for h in horizons)
     lo = max(0, p0 - week - 1)
-    hi = min(len(panel), p1 + h_max + 1)
+    hi = min(len(panel), p1 + max(h_max, day) + 1)
     x, s, rv_star = deseasonalised(panel, fit, lo, hi, inst)
     idx = panel.index[lo:hi].as_unit("ns")
     rv = panel["rv"].to_numpy(dtype=np.float64)[lo:hi]
@@ -181,20 +269,38 @@ def _block(panel: pd.DataFrame, inst: Instrument, fit: SymbolFit, p0: int, p1: i
         s_series, rv_series = pd.Series(s, index=idx), pd.Series(rv, index=idx)
         nxt = rows + 1
         target = np.where(nxt < len(idx), idx.asi8[np.minimum(nxt, len(idx) - 1)], NO_BAR)
-    variance, realised = {}, {}
+    variance, realised, big = {}, {}, {}
     for hz in horizons:
         h = hz.bars(inst)
         if mode is NextBars.SCHEDULE:
-            big = grid.sum_next(s_grid, bars, h)
+            big[hz] = grid.sum_next(s_grid, bars, h)
             if with_realised:
                 realised[hz] = grid.sum_next(rv_grid, bars, h)
         else:
-            big = forward_sum(s_series, h).to_numpy()[rows]
+            big[hz] = forward_sum(s_series, h).to_numpy()[rows]
             if with_realised:
                 realised[hz] = forward_sum(rv_series, h).to_numpy()[rows]
         hf = fit.har[hz]
-        variance[hz] = big * np.exp(predict_linear(hf.beta, xa)) * hf.smear
-    return _Block(np.arange(p0, p1), bars, variance, realised, s[rows], rv_star[rows], rv[rows], target)
+        variance[hz] = big[hz] * np.exp(predict_linear(hf.beta, xa)) * hf.smear
+    model = {hz: str(ForecasterKind.HAR_SEASONAL) for hz in horizons}
+    if ridge is not None and ridge.kinds:
+        nxt = np.full((len(idx), day), NO_BAR, dtype=np.int64)
+        nxt[rows] = _next_opens(idx, rows, bars, mode, grid, day)
+        now, day_mean = ridge.cross.at(idx)
+        b3 = b3_matrix(panel.iloc[lo:hi], s, fit.floor_star, inst, nxt, ridge.holidays, ridge.releases, now,
+                       day_mean)[rows]
+        predicted = {}
+        for hz, kind in ridge.kinds.items():
+            if kind not in predicted:
+                m = ridge.state.own[inst.name] if kind is ForecasterKind.RIDGE_OWN else ridge.state.pooled
+                xx = b3 if kind is ForecasterKind.RIDGE_OWN else np.c_[b3, class_dummies(inst, len(b3))]
+                predicted[kind] = (m.predict(xx), m.smear[inst.name])
+            pred, smear = predicted[kind]
+            j = RIDGE_HORIZONS.index(hz)
+            variance[hz] = big[hz] * np.exp(pred[:, j]) * smear[j]
+            model[hz] = str(kind)
+    reasons = {hz: (reason or {}).get(hz, "") for hz in horizons}
+    return _Block(np.arange(p0, p1), bars, variance, realised, s[rows], rv_star[rows], rv[rows], target, model, reasons)
 
 
 def _assemble(symbol: str, blocks: list[_Block], horizons: tuple[Horizon, ...], lead: int, with_realised: bool,
@@ -217,7 +323,11 @@ def _assemble(symbol: str, blocks: list[_Block], horizons: tuple[Horizon, ...], 
     n, k_h = len(pos) - lead, len(horizons)
     nxt = target[lead:].astype("datetime64[ns]")
     nxt[target[lead:] == NO_BAR] = np.datetime64("NaT")
-    variance = np.concatenate([np.concatenate([b.variance[hz] for b in blocks])[lead:] for hz in horizons])
+
+    def per_horizon(get) -> np.ndarray:
+        return np.concatenate([np.concatenate([get(b, hz) for b in blocks])[lead:] for hz in horizons])
+
+    variance = per_horizon(lambda b, hz: b.variance[hz])
     bar = np.tile(bars.asi8[lead:], k_h)
     columns = {"symbol": np.full(n * k_h, symbol, dtype=object),
                "bar": pd.DatetimeIndex(bar).tz_localize("UTC"),
@@ -226,13 +336,50 @@ def _assemble(symbol: str, blocks: list[_Block], horizons: tuple[Horizon, ...], 
                "expected": np.tile(np.concatenate([b.expected for b in blocks])[lead:], k_h),
                "rv_star": np.tile(np.concatenate([b.rv_star for b in blocks])[lead:], k_h),
                "surprise": np.tile(surprise[lead:], k_h),
-               "model": np.full(n * k_h, str(ForecasterKind.HAR_SEASONAL), dtype=object),
+               "model": per_horizon(lambda b, hz: np.full(len(b.positions), b.model[hz], dtype=object)),
+               "reason": per_horizon(lambda b, hz: np.full(len(b.positions), b.reason[hz], dtype=object)),
                "available_at": pd.DatetimeIndex(bar + HOUR.value).tz_localize("UTC"),
                "next_bar": pd.DatetimeIndex(np.tile(nxt, k_h)).tz_localize("UTC")}
     if with_realised:
-        columns["realised"] = np.concatenate([np.concatenate([b.realised[hz] for b in blocks])[lead:]
-                                              for hz in horizons])
+        columns["realised"] = per_horizon(lambda b, hz: b.realised[hz])
     return pd.DataFrame(columns)
+
+
+@dataclass(frozen=True)
+class _RidgePart:
+    basket_profiles: dict[str, SeasonalProfile]
+    own: dict[str, RidgeModel]
+    pooled: RidgeModel | None
+    skipped: dict[str, str]
+    coverage_end: pd.Timestamp
+
+
+@dataclass(frozen=True)
+class _Alphas:
+    """α carried from the cycle's tuning: per symbol for F3, per horizon for F2 (a missing entry is tuned)."""
+
+    own: Mapping[str, Mapping[Horizon, float]]
+    pooled: Mapping[Horizon, float] | None
+
+
+class _CrossCache:
+    """The basket's RV* per state over one span, and the cross-asset factor variants built from it, shared by every
+    symbol of a call (a symbol's factor leaves the symbol out when it is in the basket)."""
+
+    def __init__(self, panels: Mapping[str, pd.DataFrame], start: pd.Timestamp, end: pd.Timestamp):
+        self.panels, self.start, self.end = panels, start, end
+        self._star: dict[int, dict[str, pd.Series]] = {}
+        self._factor: dict[tuple[int, str | None, int], CrossFactor] = {}
+
+    def factor(self, state: VolState, own: str, bars_per_day: int) -> CrossFactor:
+        sid = id(state)
+        if sid not in self._star:
+            self._star[sid] = basket_star(self.panels, state.basket_profiles, self.start, self.end)
+        star = self._star[sid]
+        key = (sid, own if own in star else None, bars_per_day)
+        if key not in self._factor:
+            self._factor[key] = cross_factor_series(own, star, bars_per_day)
+        return self._factor[key]
 
 
 class VolEngine:
@@ -258,8 +405,10 @@ class VolEngine:
         return engine
 
     # -- refit ----------------------------------------------------------------------------------------------------
-    def _fit_at(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, refit_index: int) -> VolState:
-        """The state at ``anchor``: a fit for every symbol that supports one, the reason for every other symbol."""
+    def _fit_at(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, calendar: MarketCalendar,
+                donors: tuple[VolState | None, ...] = ()) -> VolState:
+        """The state at ``anchor``: a fit for every symbol that supports one, the reason for every other symbol, and
+        the ridge models the config uses. ``donors``: held states whose α a non-retune anchor may reuse."""
         cfg = self.config
         fits, skipped = {}, {}
         for s in cfg.symbols:
@@ -275,11 +424,114 @@ class VolEngine:
                 skipped[s] = f"under {MIN_TRAIN_WEEKS} weeks of training bars"
             else:
                 fits[s] = f
-        return VolState(anchor, train_start(anchor, cfg.train_months), refit_index, cfg.digest(), fits,
-                        skipped=skipped)
+        index = grid_index(anchor, cfg.refit_days, cfg.anchor_origin)
+        ridge = {}
+        if cfg.uses_ridge:
+            part = self._ridge_at(panels, anchor, calendar, fits, self._alphas(panels, anchor, index, calendar, donors))
+            ridge = {"basket_profiles": part.basket_profiles, "own": part.own, "pooled": part.pooled,
+                     "ridge_skipped": part.skipped, "coverage_end": part.coverage_end}
+        return VolState(anchor, train_start(anchor, cfg.train_months), index, cfg.digest(), fits, skipped=skipped,
+                        **ridge)
 
-    def _fit_some(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, refit_index: int) -> VolState:
-        state = self._fit_at(panels, anchor, refit_index)
+    def _alphas(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, index: int, calendar: MarketCalendar,
+                donors: tuple[VolState | None, ...]) -> _Alphas | None:
+        """None at a retune anchor (tune everything); else the α tuned at the cycle's first anchor: from a donor state
+        of the cycle, or tuned there again."""
+        cfg = self.config
+        if index % cfg.retune_every == 0:
+            return None
+        first = grid_anchor(index - index % cfg.retune_every, cfg.refit_days, cfg.anchor_origin)
+        donor = next((d for d in donors if d is not None and first <= d.anchor < anchor
+                      and (d.own or d.pooled is not None)), None)
+        if donor is None:
+            tuned = self._ridge_at(panels, first, calendar, {}, None)
+            own, pooled = tuned.own, tuned.pooled
+        else:
+            own, pooled = donor.own, donor.pooled
+        return _Alphas({s: m.alphas() for s, m in own.items()}, None if pooled is None else pooled.alphas())
+
+    def _ridge_at(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, calendar: MarketCalendar,
+                  fits: Mapping[str, SymbolFit], alphas: _Alphas | None) -> _RidgePart:
+        """The basket profiles, F3 for each configured own-ridge symbol and F2 over the pool, at ``anchor``."""
+        cfg = self.config
+        holidays, releases = calendar.for_ridge()
+        start = train_start(anchor, cfg.train_months)
+        releases.check(start, anchor)
+        holidays.check(start - STAR_HISTORY, anchor + pd.Timedelta(days=7))
+        needed = list(cfg.basket) + (list(cfg.pool) if cfg.uses_pooled else [])
+        absent = sorted({s for s in needed if s not in panels})
+        if absent:
+            raise PoolError(f"the refit at {anchor} needs panels for {absent} (factor basket or pool)")
+        profiles = {}
+        for b in cfg.basket:
+            panel = panels[b]
+            rows = panel[(panel.index >= start) & (panel.index < anchor)]
+            if len(rows) > MIN_TRAIN_WEEKS * cfg.instruments[b].bars_per_week:
+                try:
+                    profiles[b] = fits[b].profile if b in fits else SeasonalProfile.fit(rows)
+                except PanelError:
+                    continue
+        star = basket_star(panels, profiles, start - STAR_HISTORY, anchor)
+        factors: dict[tuple[str | None, int], CrossFactor] = {}
+
+        def factor(sym: str) -> CrossFactor:
+            """The cross-asset factor's series without ``sym``: one per excluded basket symbol and day length."""
+            key = (sym if sym in star else None, cfg.instruments[sym].bars_per_day)
+            if key not in factors:
+                factors[key] = cross_factor_series(sym, star, key[1])
+            return factors[key]
+
+        skipped, rows_by = {}, {}
+        for s in dict.fromkeys(cfg.own_symbols + (cfg.pool if cfg.uses_pooled else ())):
+            if s not in panels:
+                skipped[s] = "no panel"
+                continue
+            try:
+                fit = fits.get(s) or fit_symbol(panels[s], cfg.instruments[s], anchor, (), cfg.train_months)
+                rows = None if fit is None else ridge_rows(panels[s], fit, anchor, cfg.train_months, star, holidays,
+                                                           releases, factor(s))
+            except (PanelError, np.linalg.LinAlgError) as exc:
+                skipped[s] = str(exc)
+                continue
+            if rows is None:
+                skipped[s] = f"{MIN_TRAIN_WEEKS} weeks of training bars or fewer"
+            else:
+                rows_by[s] = rows
+        own = {}
+        for s in cfg.own_symbols:
+            r = rows_by.get(s)
+            if r is None:
+                continue
+            try:
+                m = fit_ridge(r.x, r.y, r.fit, r.cal, B3_COLUMNS, None if alphas is None else alphas.own.get(s))
+            except (PanelError, np.linalg.LinAlgError) as exc:
+                skipped[s] = str(exc)
+                continue
+            own[s] = with_smear(m, {s: calibration(m.predict(r.x[r.cal]), r.y[r.cal])[0]})
+        pooled = None
+        if cfg.uses_pooled:
+            members = [s for s in cfg.pool if s in rows_by]
+            try:
+                if not members:
+                    raise PanelError("no pool symbol has training rows")
+                x = np.vstack([np.c_[rows_by[s].x, class_dummies(rows_by[s].instrument, len(rows_by[s].x))]
+                               for s in members])
+                y = np.vstack([rows_by[s].y for s in members])
+                offsets = np.cumsum([0] + [len(rows_by[s].x) for s in members])
+                fit_rows = np.concatenate([rows_by[s].fit + o for s, o in zip(members, offsets)])
+                cal_rows = np.concatenate([rows_by[s].cal + o for s, o in zip(members, offsets)])
+                m = fit_ridge(x, y, fit_rows, cal_rows, B3_COLUMNS + CLASS_COLUMNS,
+                              None if alphas is None else alphas.pooled)
+                smear = {s: calibration(m.predict(x[rows_by[s].cal + o]), y[rows_by[s].cal + o])[0]
+                         for s, o in zip(members, offsets)}
+                pooled = with_smear(m, smear)
+            except (PanelError, np.linalg.LinAlgError) as exc:
+                skipped[POOLED] = str(exc)
+        return _RidgePart(profiles, own, pooled, skipped, releases.coverage_end)
+
+    def _fit_some(self, panels: Mapping[str, pd.DataFrame], anchor: pd.Timestamp, calendar: MarketCalendar,
+                  donors: tuple[VolState | None, ...]) -> VolState:
+        state = self._fit_at(panels, anchor, calendar, donors)
         if not state.fits:
             raise PanelError(f"no symbol can be fitted at {anchor}: {dict(state.skipped)}")
         return state
@@ -290,29 +542,34 @@ class VolEngine:
             return pd.Timestamp.now(tz="UTC")
         return to_utc(pd.Timestamp(ts))
 
-    def fit(self, panels: Mapping[str, pd.DataFrame], as_of: pd.Timestamp) -> "VolEngine":
+    def fit(self, panels: Mapping[str, pd.DataFrame], as_of: pd.Timestamp,
+            calendar: MarketCalendar | None = None) -> "VolEngine":
         """A new engine with the state fitted on the bars closed by ``as_of`` in the ``train_months`` before it (use
         a grid anchor, see ``due_anchor``). It keeps the two latest anchors among the held states and the new one: after
         the held state, the held state becomes the previous one; at a held anchor, the new fit replaces that state;
         between the previous and the held anchor, it replaces the previous state. Before the previous state it raises
         ``ValueError``. A symbol that cannot be fitted is skipped and named in ``state.skipped``; ``PanelError`` when no
-        symbol can be fitted."""
+        symbol can be fitted.
+
+        The ridge forecasters need ``calendar`` (holidays and releases covering the training window) and the panels of
+        the factor basket and, for F2, of the pool; ``CalendarCoverageError`` or ``PoolError`` otherwise."""
         as_of = self._utc(as_of)
+        calendar = calendar or NO_CALENDAR
         held, prev = self.state, self.previous
+        donors = (held, prev)
         if held is None:
-            new = self._fit_some(panels, as_of, 0)
+            new = self._fit_some(panels, as_of, calendar, donors)
             return self._holding(new, None, new)
         if as_of > held.anchor:
-            new = self._fit_some(panels, as_of, held.refit_index + 1)
+            new = self._fit_some(panels, as_of, calendar, donors)
             return self._holding(new, held, new)
         if as_of == held.anchor:
-            new = self._fit_some(panels, as_of, held.refit_index)
+            new = self._fit_some(panels, as_of, calendar, (prev,))
             return self._holding(new, prev, new)
         if prev is not None and as_of < prev.anchor:
-            raise ValueError(f"as_of {as_of} is before both held states ({prev.anchor}, {held.anchor}); start an engine "
-                             f"from the states of that time instead")
-        index = prev.refit_index if prev is not None and as_of == prev.anchor else held.refit_index - 1
-        new = self._fit_some(panels, as_of, index)
+            raise ValueError(f"as_of {as_of} is before both held states ({prev.anchor}, {held.anchor}); start an "
+                             f"engine from the states of that time instead")
+        new = self._fit_some(panels, as_of, calendar, () if prev is None or as_of == prev.anchor else (prev,))
         return self._holding(held, new, new)
 
     def due_anchor(self, now: pd.Timestamp | None = None) -> pd.Timestamp | None:
@@ -328,27 +585,83 @@ class VolEngine:
                 return st
         return None
 
+    def _ridge(self, s: str, state: VolState, panels: Mapping[str, pd.DataFrame], calendar: MarketCalendar,
+               nxt_last: np.ndarray, first: pd.Timestamp,
+               cross: _CrossCache) -> tuple[_Ridge | None, dict[Horizon, str]]:
+        """The ridge sources for ``s`` from ``state``, or, with ``Fallback.AUTO``, None and the reason per horizon
+        when the calendar does not cover the inputs (``nxt_last``: the next bars' opens of the last origin), a basket
+        panel is missing or the state holds no ridge model for the symbol."""
+        cfg = self.config
+        kinds = cfg.ridge_kinds(s)
+        if not kinds:
+            return None, {}
+        try:
+            holidays, releases = calendar.for_ridge()
+            last = nxt_last[nxt_last != NO_BAR]
+            until = pd.Timestamp(int(last.max()) + HOUR.value, tz="UTC") if len(last) else first
+            releases.check(first, until)
+            holidays.check(first, until)
+            absent = sorted(b for b in state.basket_profiles if b != s and b not in panels)
+            if absent:
+                raise PoolError(f"{s}: the cross-asset input needs the basket panels {absent}")
+            if ForecasterKind.RIDGE_OWN in kinds.values() and s not in state.own:
+                raise PanelError(f"{s}: the state anchored at {state.anchor} holds no F3 fit "
+                                 f"({state.ridge_skipped.get(s, 'not fitted')})")
+            if ForecasterKind.RIDGE_POOLED in kinds.values() and (state.pooled is None or s not in state.pooled.smear):
+                why = state.ridge_skipped.get(POOLED) or state.ridge_skipped.get(s, "not in the pooled fit")
+                raise PanelError(f"{s}: the state anchored at {state.anchor} holds no F2 fit for it ({why})")
+        except (CalendarCoverageError, PoolError, PanelError) as exc:
+            if cfg.fallback is Fallback.RAISE:
+                raise
+            return None, {hz: f"{kind} unavailable, F1 used: {exc}" for hz, kind in kinds.items()}
+        factor = cross.factor(state, s, cfg.instruments[s].bars_per_day)
+        return _Ridge(state, kinds, holidays, releases, factor), {}
+
+    def _block_for(self, s: str, state: VolState, panels: Mapping[str, pd.DataFrame], calendar: MarketCalendar,
+                   p0: int, p1: int, mode: NextBars, grid: ScheduleGrid | None, with_realised: bool,
+                   cross: _CrossCache) -> _Block:
+        """``_block`` for ``s`` on rows [p0, p1) from ``state``, with the ridge sources it needs."""
+        panel, inst = panels[s], self.config.instruments[s]
+        fit = state.fits[s]
+        ridge, reason = None, {}
+        if self.config.ridge_kinds(s):
+            idx = panel.index
+            day = inst.bars_per_day
+            if mode is NextBars.SCHEDULE:
+                nxt_last = grid.next_opens(idx[[p1 - 1]], day)[0]
+            else:
+                nxt_last = np.full(day, NO_BAR, dtype=np.int64)
+                ahead = idx[p1:p1 + day].as_unit("ns").asi8
+                nxt_last[:len(ahead)] = ahead
+            ridge, reason = self._ridge(s, state, panels, calendar, nxt_last, idx[p0], cross)
+        return _block(panel, inst, fit, p0, p1, self.config.horizons, mode, grid, with_realised, ridge, reason)
+
     # -- forecasts ------------------------------------------------------------------------------------------------
     def forecast(self, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp | None = None,
-                 closures: Mapping[str, pd.DataFrame] | None = None, emitted: VolForecast | None = None) -> VolForecast:
+                 calendar: MarketCalendar | None = None, emitted: VolForecast | None = None) -> VolForecast:
         """Forecasts from the latest bar closed by ``at`` (default: the system clock; a naive time is taken as UTC) for
-        every configured symbol, on the trading schedule less ``closures`` (per symbol, [start, end) windows).
-        ``emitted`` is what an earlier call returned (live: the previous call, or the forecast log after a restart):
-        ``surprise`` then divides by the 1-step forecast actually issued at the previous kept bar; a symbol without that
-        row in ``emitted`` recomputes it from the state live for that bar.
+        every configured symbol, on the trading schedule less the calendar's closures. ``calendar`` also carries the
+        holidays and releases the ridge forecasters read. ``emitted`` is what an earlier call returned (live: the
+        previous call, or the forecast log after a restart): ``surprise`` then divides by the 1-step forecast actually
+        issued at the previous kept bar; a symbol without that row in ``emitted`` recomputes it from the state live for
+        that bar.
 
-        A symbol that cannot be forecast leaves the result and its error goes in ``failed``: ``StaleDataError`` when more
-        than ``max_missing_hours`` scheduled hours have closed since its latest bar (a stopped feed), ``PanelError`` for
-        no panel, no closed bar or no fit in the state, ``StateMismatchError`` or ``StaleStateError`` when no usable state
-        was live for its bar. When no symbol can be forecast, the first symbol's error is raised."""
+        A symbol that cannot be forecast leaves the result and its error goes in ``failed``: ``StaleDataError`` when
+        more than ``max_missing_hours`` scheduled hours have closed since its latest bar (a stopped feed),
+        ``PanelError`` for no panel, no closed bar or no fit in the state, ``StateMismatchError`` or ``StaleStateError``
+        when no usable state was live for its bar, and, under ``Fallback.RAISE``, the ridge errors. When no symbol can
+        be forecast, the first symbol's error is raised."""
         if self.state is None:
             raise VolError("fit or load a state first")
         at = self._utc(at)
-        closures = closures or {}
+        calendar = calendar or NO_CALENDAR
+        firsts = [panels[s].index[max(p - 2, 0)] for s in self.config.symbols if s in panels
+                  and (p := int(panels[s].index.searchsorted(at - HOUR, side="right"))) > 0]
+        cross = _CrossCache(panels, min(firsts, default=at) - CROSS_SPAN, at)
         frames, failed = [], {}
         for s in self.config.symbols:
             try:
-                frames.append(self._forecast_symbol(s, panels, at, closures.get(s), emitted))
+                frames.append(self._forecast_symbol(s, panels, at, calendar, emitted, cross))
             except VolError as exc:
                 failed[s] = exc
         if not frames:
@@ -358,8 +671,8 @@ class VolEngine:
             raise first
         return VolForecast(pd.concat(frames, ignore_index=True), failed)
 
-    def _forecast_symbol(self, s: str, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp,
-                         closures: pd.DataFrame | None, emitted: VolForecast | None) -> pd.DataFrame:
+    def _forecast_symbol(self, s: str, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp, calendar: MarketCalendar,
+                         emitted: VolForecast | None, cross: _CrossCache) -> pd.DataFrame:
         if s not in panels:
             raise PanelError(f"no panel for {s}")
         panel, inst = panels[s], self.config.instruments[s]
@@ -379,36 +692,38 @@ class VolEngine:
         if fit is None:
             reason = state.skipped.get(s, "not fitted")
             raise PanelError(f"{s}: the state anchored at {state.anchor} holds no fit ({reason})")
-        grid = ScheduleGrid(inst, idx[max(p - 2, 0)], max(bar, at), closures)
+        grid = ScheduleGrid(inst, idx[max(p - 2, 0)], max(bar, at), calendar.closures.get(s))
         missed = int(grid.grid.searchsorted(at - HOUR, side="right") - grid.grid.searchsorted(bar, side="right"))
         if missed > self.config.max_missing_hours:
             raise StaleDataError(f"{s}: the latest closed bar opened at {bar}; {missed} scheduled hours have closed "
                                  f"since, by {at} (limit {self.config.max_missing_hours}): the feed has stopped")
         horizons = self.config.horizons
+
+        def block(st: VolState, p0: int, p1: int) -> _Block:
+            return self._block_for(s, st, panels, calendar, p0, p1, NextBars.SCHEDULE, grid, False, cross)
+
         seed = _emitted_h1(emitted, s, idx[p - 2]) if emitted is not None and p >= 2 else None
         if seed is not None:
-            block = _block(panel, inst, fit, p - 1, p, horizons, NextBars.SCHEDULE, grid, False)
-            return _assemble(s, [block], horizons, 0, False, seed)
+            return _assemble(s, [block(state, p - 1, p)], horizons, 0, False, seed)
         blocks, lead, q0 = [], 0, p - 1
         if p >= 2:
             prev_state = self._active(idx[p - 2])
-            prev_fit = None if prev_state is None else prev_state.fits.get(s)
-            if prev_fit is fit:
+            if prev_state is state:
                 q0, lead = p - 2, 1
-            elif prev_fit is not None:
-                blocks.append(_block(panel, inst, prev_fit, p - 2, p - 1, horizons, NextBars.SCHEDULE, grid, False))
+            elif prev_state is not None and s in prev_state.fits:
+                blocks.append(block(prev_state, p - 2, p - 1))
                 lead = 1
-        blocks.append(_block(panel, inst, fit, q0, p, horizons, NextBars.SCHEDULE, grid, False))
+        blocks.append(block(state, q0, p))
         return _assemble(s, blocks, horizons, lead, False)
 
     def walk_forward(self, panels: Mapping[str, pd.DataFrame], start: pd.Timestamp, end: pd.Timestamp | None = None,
-                     next_bars: NextBars | None = None,
-                     closures: Mapping[str, pd.DataFrame] | None = None) -> WalkForward:
+                     next_bars: NextBars | None = None, calendar: MarketCalendar | None = None) -> WalkForward:
         """Refit on the grid and forecast only out of sample: every origin in [start, end] uses the state of the latest
         anchor at or before it. ``next_bars`` defaults to the config's; ``NextBars.PANEL`` is the study's convention
-        (``closures`` apply to ``NextBars.SCHEDULE`` only). A symbol without a panel, with an empty one or with no
-        forecast in the run is named in ``forecasts.failed``; ``PanelError`` when no symbol has a forecast."""
+        (the calendar's closures apply to ``NextBars.SCHEDULE`` only). A symbol without a panel, with an empty one or
+        with no forecast in the run is named in ``forecasts.failed``; ``PanelError`` when no symbol has a forecast."""
         mode = self.config.next_bars if next_bars is None else next_bars
+        calendar = calendar or NO_CALENDAR
         start = self._utc(start)
         end = None if end is None else self._utc(end)
         failed: dict[str, VolError] = {}
@@ -420,13 +735,19 @@ class VolEngine:
         usable = [s for s in self.config.symbols if s not in failed]
         if not usable:
             raise PanelError(f"no usable panel: {'; '.join(str(e) for e in failed.values())}")
-        closures = closures or {}
         last = max(panels[s].index[-1] for s in usable)
         end = last if end is None else min(end, last)
         marks = anchors(start, end, self.config.refit_days, self.config.anchor_origin)
         windows = list(zip(marks[:-1], marks[1:]))
-        states = tuple(self._fit_at(panels, a, k) for k, (a, _) in enumerate(windows))
+        states, donor = [], None
+        for a, _ in windows:
+            donor = self._fit_at(panels, a, calendar, (donor,))
+            states.append(donor)
         seed_state = None                                    # the anchor before the first window, fitted on demand
+        caches = []
+        for a, b in windows:
+            firsts = [panels[s].index[max(int(panels[s].index.searchsorted(a)) - 1, 0)] for s in usable]
+            caches.append(_CrossCache(panels, min(firsts) - CROSS_SPAN, b))
         frames = []
         for s in usable:
             panel, inst = panels[s], self.config.instruments[s]
@@ -434,13 +755,12 @@ class VolEngine:
             grid = None
             if mode is NextBars.SCHEDULE:
                 first = int(idx.searchsorted(max(marks[0], start)))
-                grid = ScheduleGrid(inst, idx[max(first - 1, 0)], end, closures.get(s))
+                grid = ScheduleGrid(inst, idx[max(first - 1, 0)], end, calendar.closures.get(s))
             blocks, lead = [], 0
             for k, (state, (a, b)) in enumerate(zip(states, windows)):
-                fit = state.fits.get(s)
                 p0 = max(int(idx.searchsorted(a)), int(idx.searchsorted(start)))
                 p1 = min(int(idx.searchsorted(b)), int(idx.searchsorted(end, side="right")))
-                if fit is None or p0 >= p1:
+                if s not in state.fits or p0 >= p1:
                     continue
                 if not blocks and p0 > 0:                    # the bar before the first origin: its 1-step forecast,
                     before = idx[p0 - 1]                     # from the state live for it, as live holds it
@@ -449,14 +769,13 @@ class VolEngine:
                     else:
                         prior_anchor = previous_anchor(a, self.config.refit_days)                   # same grid
                         if k == 0 and seed_state is None and before >= prior_anchor:
-                            seed_state = self._fit_at(panels, prior_anchor, -1)
+                            seed_state = self._fit_at(panels, prior_anchor, calendar)
                         prior = seed_state if k == 0 else states[k - 1]
-                        prior_fit = None if prior is None or before < prior.anchor else prior.fits.get(s)
-                        if prior_fit is not None:
-                            blocks.append(_block(panel, inst, prior_fit, p0 - 1, p0, self.config.horizons, mode,
-                                                 grid, True))
+                        if prior is not None and before >= prior.anchor and s in prior.fits:
+                            blocks.append(self._block_for(s, prior, panels, calendar, p0 - 1, p0, mode, grid, True,
+                                                          caches[k]))
                             lead = 1
-                blocks.append(_block(panel, inst, fit, p0, p1, self.config.horizons, mode, grid, True))
+                blocks.append(self._block_for(s, state, panels, calendar, p0, p1, mode, grid, True, caches[k]))
             if blocks:
                 frames.append(_assemble(s, blocks, self.config.horizons, lead, True))
             else:
@@ -465,7 +784,7 @@ class VolEngine:
         if not frames:
             raise PanelError(f"no symbol has {MIN_TRAIN_WEEKS} weeks of training bars before an anchor in "
                              f"[{start}, {end}]")
-        return WalkForward(VolForecast(pd.concat(frames, ignore_index=True), failed), states)
+        return WalkForward(VolForecast(pd.concat(frames, ignore_index=True), failed), tuple(states))
 
     # -- persistence ----------------------------------------------------------------------------------------------
     def save(self, directory: Path) -> Path:

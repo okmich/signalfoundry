@@ -7,7 +7,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, Horizon, Instrument, NextBars, PanelError, StaleDataError,
+from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, Horizon, Instrument, MarketCalendar, NextBars, PanelError,
+                                        StaleDataError,
                                         StaleStateError, StateMismatchError, VolConfig, VolEngine, VolState,
                                         due_anchor, hourly_panel, saved_states, schedule_grid)
 from okmich_quant_ml.volatility.schedule import previous_anchor
@@ -23,7 +24,7 @@ H = pd.Timedelta(hours=1)
 
 def _wf(panels: dict, mode: NextBars | None = None, closures: dict | None = None) -> pd.DataFrame:
     engine = VolEngine(VolConfig(symbols=tuple(panels)))
-    frame = engine.walk_forward(panels, START, next_bars=mode, closures=closures).forecasts.frame
+    frame = engine.walk_forward(panels, START, next_bars=mode, calendar=MarketCalendar(closures or {})).forecasts.frame
     return frame.set_index(["symbol", "bar", "horizon"]).sort_index()
 
 
@@ -157,8 +158,8 @@ def test_a_closure_learned_later_cannot_rewrite_the_issued_forecast(synthetic_pa
     assert h1(issued)["bar"] == b0 and h1(issued)["next_bar"] == b1
     halted = {"EURUSD": synthetic_panels["EURUSD"].drop(b1)}
     late = {"EURUSD": pd.DataFrame({"start": [b1], "end": [b2]})}
-    logged = engine.forecast(halted, at=b2 + H, closures=late, emitted=issued)
-    recomputed = engine.forecast(halted, at=b2 + H, closures=late)
+    logged = engine.forecast(halted, at=b2 + H, calendar=MarketCalendar(late), emitted=issued)
+    recomputed = engine.forecast(halted, at=b2 + H, calendar=MarketCalendar(late))
     assert h1(logged)["bar"] == b2 and np.isnan(h1(logged)["surprise"])
     assert np.isfinite(h1(recomputed)["surprise"])
     same = engine.forecast(synthetic_panels, at=b2, emitted=issued)   # schedule unchanged: log = recomputation
@@ -218,7 +219,8 @@ def test_closures_move_the_forecast_and_live_equals_walk_forward(synthetic_panel
     assert shut.loc[origin, "variance"] != plain.loc[origin, "variance"]
     engine = VolEngine(VolConfig(symbols=tuple(synthetic_panels))).fit(synthetic_panels, as_of=ANCHOR)
     at = t - H
-    live = engine.forecast(synthetic_panels, at=at, closures=closures).frame.set_index(["symbol", "bar", "horizon"])
+    live = engine.forecast(synthetic_panels, at=at, calendar=MarketCalendar(closures)).frame.set_index(["symbol", "bar",
+                                                                                                 "horizon"])
     pd.testing.assert_frame_equal(live[COMPARED].sort_index(), shut.loc[live.index, COMPARED].sort_index(), rtol=1e-12,
                                   atol=0)
 

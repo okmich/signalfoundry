@@ -1,19 +1,28 @@
-"""F1, HAR seasonal: the clock's expected variance times HAR on deseasonalised RV, one OLS per horizon.
+"""The forecasters: F1 (HAR seasonal) and the ridge on B3 that F2 (pooled) and F3 (own symbol) fit.
 
-Inputs at t: ln RV*_t, ln mean RV* over the last day and over the last week (``bars_per_day`` and ``bars_per_week``
-kept bars), each floored at the training 0.5% quantile of positive RV*. Target: ln(V_{t,h} / S_{t,h}), floored, where
-V_{t,h} is the RV summed over the next h kept bars. Forecast: V̂_{t,h} = S_{t,h} · exp(x_t′β) · smear, with the
-Duan smear mean(exp(residual)) on the training rows.
+F1: the clock's expected variance times HAR on deseasonalised RV, one OLS per horizon. Inputs at t: ln RV*_t, ln mean
+RV* over the last day and over the last week (``bars_per_day`` and ``bars_per_week`` kept bars), each floored at the
+training 0.5% quantile of positive RV*. Target: ln(V_{t,h} / S_{t,h}), floored, where V_{t,h} is the RV summed over the
+next h kept bars. Forecast: V̂_{t,h} = S_{t,h} · exp(x_t′β) · smear, with the Duan smear mean(exp(residual)) on the
+training rows.
+
+Ridge (spec §3.4): the same target on the B3 inputs, for all three horizons at once. Training origins end one trading
+day before the anchor; the last 15% are calibration rows and the fit rows end one trading day before them. Inputs and
+targets are standardised on the finite fit rows; a missing input is set to the fit mean (0 after scaling). α comes from
+{0.1, 1, 10, 100, 1000}, per horizon, by QLIKE on the calibration rows after smearing; the smear is per symbol, on that
+symbol's calibration rows. F2 fits one ridge over every pool symbol's rows plus asset-class dummies; F3 one per symbol.
 """
 from __future__ import annotations
 
+import dataclasses
 import enum
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
+import scipy.linalg
 
 from okmich_quant_ml.volatility.errors import PanelError
 from okmich_quant_ml.volatility.instruments import Instrument
@@ -24,6 +33,9 @@ FLOOR_Q = 0.005
 MIN_TRAIN_WEEKS = 4                  # fewer training bars than this many weeks: no fit for the symbol at this anchor
 MIN_ROWS_WEEKS = 2                   # usable regression rows and positive-RV hours a fit needs, in weeks of bars
 HAR_COLUMNS = ("har_h", "har_d", "har_w")
+ALPHAS = (0.1, 1.0, 10.0, 100.0, 1000.0)
+CAL_SHARE = 0.15
+SCALE_EPS = 1e-12
 
 
 class Horizon(enum.StrEnum):
@@ -150,3 +162,98 @@ def deseasonalised(panel: pd.DataFrame, fit: SymbolFit, lo: int, hi: int, instru
     s = fit.profile.expected(work)
     rv_star = work["rv"].to_numpy(dtype=np.float64) / s
     return har_features(rv_star, instrument, fit.floor_star), s, rv_star
+
+
+RIDGE_HORIZONS = (Horizon.H1, Horizon.H4, Horizon.DAY)       # a ridge model always serves all three
+
+
+def calibration(pred: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-horizon Duan smear mean(exp(residual)) on the finite rows, and the QLIKE it implies (calibration rows)."""
+    resid = y - pred
+    smear = np.array([np.mean(np.exp(resid[np.isfinite(resid[:, j]), j])) for j in range(resid.shape[1])])
+    ratio = np.exp(resid) / smear
+    return smear, np.nanmean(ratio - np.log(ratio) - 1.0, axis=0)
+
+
+@dataclass(frozen=True)
+class RidgeModel:
+    """One ridge per horizon (``RIDGE_HORIZONS``) on inputs standardised on the fit rows, and the smear per symbol.
+
+    ``predict`` returns ln(V / S) before the smear: V̂ = S · exp(prediction) · smear[symbol]. Read-only after the
+    fit."""
+
+    columns: tuple[str, ...]
+    x_mean: np.ndarray               # (p,)
+    x_scale: np.ndarray              # (p,)
+    y_mean: np.ndarray               # (3,)
+    y_scale: np.ndarray              # (3,)
+    coef: np.ndarray                 # (3, p)
+    intercept: np.ndarray            # (3,)
+    alpha: np.ndarray                # (3,)
+    smear: Mapping[str, np.ndarray] = field(default_factory=dict)     # symbol -> (3,)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "columns", tuple(self.columns))
+        for name in ("x_mean", "x_scale", "y_mean", "y_scale", "coef", "intercept", "alpha"):
+            object.__setattr__(self, name, frozen_array(getattr(self, name)))
+        object.__setattr__(self, "smear", MappingProxyType({s: frozen_array(v) for s, v in self.smear.items()}))
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        """(n, 3) ln(V / S) before the smear; a missing input counts as its fit mean."""
+        xs = np.nan_to_num((x - self.x_mean) / self.x_scale, nan=0.0)
+        return (xs @ self.coef.T + self.intercept) * self.y_scale + self.y_mean
+
+    def alphas(self) -> dict[Horizon, float]:
+        return {hz: float(a) for hz, a in zip(RIDGE_HORIZONS, self.alpha)}
+
+
+def fit_ridge(x: np.ndarray, y: np.ndarray, fit_rows: np.ndarray, cal_rows: np.ndarray, columns: tuple[str, ...],
+              alphas: Mapping[Horizon, float] | None = None, min_rows: int = 1) -> RidgeModel:
+    """The ridge per horizon on the finite fit rows (inputs and targets standardised there). ``alphas`` None tunes each
+    horizon's α over ``ALPHAS`` by QLIKE on ``cal_rows`` after smearing; the model has no smear yet (``with_smear``).
+    ``PanelError`` with fewer than ``min_rows`` finite fit rows or a target without variation."""
+    ok = np.isfinite(x[fit_rows]).all(axis=1) & np.isfinite(y[fit_rows]).all(axis=1)
+    xf, yf = x[fit_rows][ok], y[fit_rows][ok]
+    if len(xf) < max(min_rows, xf.shape[1] + 1):
+        raise PanelError(f"{len(xf)} finite ridge fit rows (need {max(min_rows, xf.shape[1] + 1)})")
+    x_mean, x_scale = xf.mean(axis=0), xf.std(axis=0)
+    x_scale[x_scale < SCALE_EPS] = 1.0
+    xs = (xf - x_mean) / x_scale
+    y_mean, y_scale = yf.mean(axis=0), yf.std(axis=0)
+    if (y_scale < SCALE_EPS).any():
+        raise PanelError("a ridge target has no variation on the fit rows")
+    ys = (yf - y_mean) / y_scale
+    # scikit-learn's Ridge (cholesky, intercept): centre, solve (XᵀX + αI)β = Xᵀy, intercept = ȳ - x̄β; XᵀX once
+    xs_mean, ys_mean = xs.mean(axis=0), ys.mean(axis=0)
+    centred = xs - xs_mean
+    gram = centred.T @ centred
+    rhs = centred.T @ (ys - ys_mean)
+
+    def solve(j: int, a: float) -> tuple[np.ndarray, float]:
+        lhs = gram.copy()
+        lhs.flat[::lhs.shape[0] + 1] += a
+        coef = scipy.linalg.solve(lhs, rhs[:, j], assume_a="pos", overwrite_a=True)
+        return coef, float(ys_mean[j] - xs_mean @ coef)
+
+    n_h = y.shape[1]
+    if alphas is not None:
+        chosen = [float(alphas[hz]) for hz in RIDGE_HORIZONS[:n_h]]
+        solved = [solve(j, chosen[j]) for j in range(n_h)]
+    else:
+        xc = np.nan_to_num((x[cal_rows] - x_mean) / x_scale, nan=0.0)
+        trials, scores = [], []
+        for a in ALPHAS:
+            fits = [solve(j, a) for j in range(n_h)]
+            pred = np.column_stack([xc @ c + b for c, b in fits]) * y_scale + y_mean
+            scores.append(calibration(pred, y[cal_rows])[1])
+            trials.append(fits)
+        best = [int(np.nanargmin(np.array(scores)[:, j])) for j in range(n_h)]
+        chosen = [ALPHAS[k] for k in best]
+        solved = [trials[best[j]][j] for j in range(n_h)]
+    return RidgeModel(columns, x_mean, x_scale, y_mean, y_scale, np.vstack([c for c, _ in solved]),
+                      np.array([b for _, b in solved]), np.array(chosen))
+
+
+def with_smear(model: RidgeModel, smear: Mapping[str, np.ndarray]) -> RidgeModel:
+    """The model with each symbol's smear (3,) added."""
+    return dataclasses.replace(model, smear={**model.smear, **smear})

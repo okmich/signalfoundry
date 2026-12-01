@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from okmich_quant_ml.volatility import NextBars, VolConfig, VolEngine
+from okmich_quant_ml.volatility import MarketCalendar, NextBars, VolConfig, VolEngine
 
 from .conftest import NY
 
@@ -45,7 +45,7 @@ def _summary(panels: dict[str, pd.DataFrame]) -> dict:
     out: dict = {"forecasts": {}, "states": {}}
     for mode in NextBars:
         closures = CLOSURES if mode is NextBars.SCHEDULE else None
-        wf = engine.walk_forward(panels, START, next_bars=mode, closures=closures)
+        wf = engine.walk_forward(panels, START, next_bars=mode, calendar=MarketCalendar(closures or {}))
         frame = wf.forecasts.frame.sort_values(["symbol", "horizon", "bar"])
         for (s, hz), g in frame.groupby(["symbol", "horizon"], sort=True):
             sample = g.iloc[::STEP]

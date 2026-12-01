@@ -211,9 +211,10 @@ def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame
     ``bars``: OHLC (``spread`` and ``volume`` optional) of 5 minutes or finer, indexed by the bar open and read by the
     index's timezone (naive: UTC). ``drops``: optional [start, end) windows (columns ``start``, ``end``, read the same
     way) of corrupt or spliced data, removed first (also stamps that a clock break left duplicated or out of order
-    inside them) and before the hours are formed, so an hour left with fewer than 10 bars is dropped like a thin hour. Bars with a non-finite or non-positive close are invalid values and are removed; prices
-    are never edited. Raises ``PanelError`` when no hour is kept and ``ClockError`` when the stamps are not sorted and
-    unique or their timezone is wrong (module docstring).
+    inside them) and before the hours are formed, so an hour left with fewer than 10 bars is dropped like a thin hour.
+    Bars with a non-finite or non-positive close are invalid values and are removed; prices are never edited. Raises
+    ``PanelError`` when no hour is kept and ``ClockError`` when the stamps are not sorted and unique or their timezone
+    is wrong (module docstring).
     """
     missing = [c for c in PRICE_COLUMNS if c not in bars.columns]
     if missing:

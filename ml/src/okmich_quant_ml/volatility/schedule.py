@@ -65,6 +65,19 @@ def previous_anchor(anchor: pd.Timestamp, refit_days: int = REFIT_DAYS) -> pd.Ti
     return naive.tz_localize(NY).tz_convert("UTC")
 
 
+def grid_index(anchor: pd.Timestamp, refit_days: int = REFIT_DAYS, origin: pd.Timestamp = ANCHOR_ORIGIN) -> int:
+    """The position of the grid anchor at or before ``anchor`` on the refit grid (``origin`` is 0)."""
+    o = origin.tz_convert(NY).tz_localize(None)
+    a = anchor.tz_convert(NY).tz_localize(None)
+    return int(np.floor((a - o) / pd.Timedelta(days=refit_days)))
+
+
+def grid_anchor(index: int, refit_days: int = REFIT_DAYS, origin: pd.Timestamp = ANCHOR_ORIGIN) -> pd.Timestamp:
+    """The grid anchor at ``index`` (UTC), midnight New York."""
+    naive = origin.tz_convert(NY).tz_localize(None) + index * pd.Timedelta(days=refit_days)
+    return naive.tz_localize(NY).tz_convert("UTC")
+
+
 def train_start(anchor: pd.Timestamp, months: int = TRAIN_MONTHS) -> pd.Timestamp:
     """First instant of the training window (the study subtracts calendar months from the UTC anchor)."""
     return anchor - pd.DateOffset(months=months)
@@ -138,6 +151,15 @@ class ScheduleGrid:
         """The scheduled bar after each origin, as UTC nanoseconds (the minimum int64 where the grid ends first)."""
         p = self._next(origins)
         out = np.full(len(origins), np.iinfo(np.int64).min)
+        ok = p < len(self.grid)
+        out[ok] = self.grid.asi8[p[ok]]
+        return out
+
+    def next_opens(self, origins: pd.DatetimeIndex, k: int) -> np.ndarray:
+        """(n, k) opens (UTC nanoseconds) of the next k scheduled bars after each origin; the minimum int64 where the
+        grid ends first."""
+        p = self._next(origins)[:, None] + np.arange(k)
+        out = np.full(p.shape, np.iinfo(np.int64).min)
         ok = p < len(self.grid)
         out[ok] = self.grid.asi8[p[ok]]
         return out

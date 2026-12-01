@@ -43,6 +43,29 @@ def synthetic_five_minute(start: str, end: str, seed: int = 0, crypto: bool = Fa
                          "spread": np.full(len(idx), 8.0)}, index=idx)
 
 
+def synthetic_releases(first: str = "2023-01", last: str = "2026-12") -> pd.DataFrame:
+    """Every release event once a month on fixed days, 08:30 or 14:00 New York (an ECB pair at 07:45/08:30)."""
+    rows = []
+    for month in pd.period_range(first, last, freq="M"):
+        for day, hhmm, name in ((3, "08:30", "US_NFP"), (12, "08:30", "US_CPI"), (13, "08:30", "US_PPI"),
+                                (15, "08:30", "US_RETAIL_SALES"), (26, "08:30", "US_PCE"), (27, "08:30", "US_GDP"),
+                                (18, "14:00", "US_FOMC_STATEMENT"), (18, "14:30", "US_FOMC_PRESS_CONFERENCE"),
+                                (10, "07:45", "EU_ECB_RATE_DECISION"), (10, "08:30", "EU_ECB_PRESS_CONFERENCE"),
+                                (20, "07:00", "UK_BOE_RATE_DECISION")):
+            stamp = pd.Timestamp(f"{month.year}-{month.month:02d}-{day:02d} {hhmm}", tz=NY).tz_convert("UTC")
+            rows.append({"timestamp_utc": stamp, "event_name": name})
+    return pd.DataFrame(rows)
+
+
+@pytest.fixture(scope="session")
+def synthetic_calendar():
+    """Holidays from the study's calendars and synthetic monthly releases, every month fetched."""
+    from okmich_quant_ml.volatility import HolidayDates, MarketCalendar, ReleaseCalendar
+    events = synthetic_releases()
+    months = frozenset(pd.period_range("2023-01", "2026-12", freq="M"))
+    return MarketCalendar(holidays=HolidayDates.standard(2020, 2030), releases=ReleaseCalendar(events, months))
+
+
 @pytest.fixture(scope="session")
 def synthetic_panels() -> dict[str, pd.DataFrame]:
     """Hourly panels of one FX-like and one crypto-like symbol, 2024-01 → 2025-07."""

@@ -102,7 +102,9 @@ def in_weekend(index: pd.DatetimeIndex) -> np.ndarray:
     """True for instants in the weekend close of non-crypto markets: Friday 17:00 to Sunday 17:00 New York."""
     ny = _new_york(index)
     dow, hour = ny.dayofweek.to_numpy(), ny.hour.to_numpy()
-    return ((dow == WEEK_CLOSE[0]) & (hour >= WEEK_CLOSE[1])) | (dow == 5) | ((dow == WEEK_OPEN[0]) & (hour < WEEK_OPEN[1]))
+    after_close = (dow == WEEK_CLOSE[0]) & (hour >= WEEK_CLOSE[1])
+    before_open = (dow == WEEK_OPEN[0]) & (hour < WEEK_OPEN[1])
+    return after_close | (dow == 5) | before_open
 
 
 def session_bucket(index: pd.DatetimeIndex) -> np.ndarray:

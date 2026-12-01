@@ -67,14 +67,14 @@ def test_a_wrong_timezone_raises_and_says_how_far_off(five):
     digits = five.index.tz_localize(None) + pd.Timedelta(hours=2)
     index = FXPIG_INSTRUMENTS["US500"]
     with pytest.raises(ClockError, match=r"weekend.*\+1 h off their timezone label"):
-        hourly_panel(five.set_axis(digits.tz_localize("+01:00")), index)                       # late: Friday close moves
+        hourly_panel(five.set_axis(digits.tz_localize("+01:00")), index)                       # late: the Friday close
     with pytest.raises(ClockError, match=r"roll hour.*-1 h off their timezone label"):
         hourly_panel(five.set_axis(digits.tz_localize("+03:00")), index)                       # early: the break fills
     with pytest.raises(ClockError, match=r"weekend.*\+2 h off UTC \(naive"):
         hourly_panel(five.set_axis(digits), INST)                                              # naive server time
     hourly_panel(five.set_axis(digits.tz_localize("+02:00")), index)
     crypto = synthetic_five_minute("2025-01-05", "2025-01-12", seed=8, crypto=True)
-    hourly_panel(crypto, FXPIG_INSTRUMENTS["BTCUSDT"])                                         # crypto trades the weekend
+    hourly_panel(crypto, FXPIG_INSTRUMENTS["BTCUSDT"])                                         # crypto: every hour
 
 
 def test_known_bad_windows_go_in_drops(five):
@@ -110,7 +110,8 @@ def test_decision_times_are_read_by_their_timezone(synthetic_panels):
     at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
     frame = engine.forecast(synthetic_panels, at=at).frame
     pd.testing.assert_frame_equal(athens.forecast(synthetic_panels, at=at.tz_convert("Asia/Tokyo")).frame, frame)
-    pd.testing.assert_frame_equal(engine.forecast(synthetic_panels, at=at.tz_localize(None)).frame, frame)   # naive: UTC
+    naive = engine.forecast(synthetic_panels, at=at.tz_localize(None)).frame                   # naive: UTC
+    pd.testing.assert_frame_equal(naive, frame)
 
 
 def test_a_stopped_feed_raises_but_a_weekend_does_not(synthetic_panels):
