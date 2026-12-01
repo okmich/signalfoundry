@@ -308,15 +308,14 @@ def _decode_label_from_ticks(symbols: list) -> Optional[timezone]:
 
 
 def _merge_dataframes(existing_df: pd.DataFrame, new_df: pd.DataFrame) -> pd.DataFrame:
-    """Merge existing and new data, keeping latest on duplicate timestamps.
+    """Merge existing and new data, keeping the new bar on a duplicate timestamp.
 
-    New data is appended after existing so that keep='last' prefers the
-    newer bar when timestamps collide (e.g., broker corrections).
-    Deduplication is on the index (timestamp), not row content.
+    Duplicates are resolved in append order (new after existing) before sorting, so a stored bar that was still forming
+    when it was saved is replaced by its completed version; a sort first would leave the order of equal stamps
+    undefined. Deduplication is on the index (timestamp), not row content.
     """
-    merged = pd.concat([existing_df, new_df]).sort_index()
-    merged = merged[~merged.index.duplicated(keep="last")]
-    return merged
+    merged = pd.concat([existing_df, new_df])
+    return merged[~merged.index.duplicated(keep="last")].sort_index()
 
 
 def _validate_post_merge(merged_df: pd.DataFrame, existing_df: Optional[pd.DataFrame], new_df: pd.DataFrame, symbol: str) -> Optional[str]:

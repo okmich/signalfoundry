@@ -302,6 +302,17 @@ def test_hdf5_incremental_run_keeps_server_clock(make_fetcher):
     assert str(out.index.tz) == str(stored.index.tz) and (out.index.tz_localize(None) == srv.index).all()
 
 
+@pytest.mark.parametrize("n", [20, 200, 2000, 20000])
+def test_merge_keeps_the_fetched_version_of_every_overlapping_bar(n):
+    """The stored last bar may have been saved while forming; the refetch overlaps it and must win, at any file size."""
+    index = pd.date_range("2025-01-06", periods=n, freq="5min")
+    stored = pd.DataFrame({"close": 1.0}, index=index)
+    fetched = pd.DataFrame({"close": 1.2}, index=index[-13:].append(pd.DatetimeIndex([index[-1] + pd.Timedelta("5min")])))
+    merged = _merge_dataframes(stored, fetched)
+    assert merged.index.is_monotonic_increasing and not merged.index.has_duplicates and len(merged) == n + 1
+    assert (merged["close"].iloc[-14:] == 1.2).all() and (merged["close"].iloc[:-14] == 1.0).all()
+
+
 def test_post_merge_rejects_an_index_of_mixed_labels():
     """The old failure itself: bars under two labels concatenate into an object index, which is now refused."""
     a = pd.DataFrame({"close": [1.0]}, index=pd.DatetimeIndex([datetime(2026, 7, 1, 10)]).tz_localize("+02:00"))
