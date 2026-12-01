@@ -8,8 +8,9 @@ import pandas as pd
 import pytest
 
 from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, Horizon, Instrument, NextBars, PanelError,
-                                        StaleStateError, StateMismatchError, VolConfig, VolEngine, due_anchor,
-                                        hourly_panel, saved_states, schedule_grid)
+                                        StaleStateError, StateMismatchError, VolConfig, VolEngine, VolState,
+                                        due_anchor, hourly_panel, saved_states, schedule_grid)
+from okmich_quant_ml.volatility import state as state_module
 
 from .conftest import NY, synthetic_five_minute
 
@@ -150,6 +151,21 @@ def test_closures_leave_the_schedule():
     assert t not in schedule_grid(inst, *span, closures=closed(t, t + pd.Timedelta(minutes=11)))   # 49 min open
 
 
+def test_overlapping_closures_count_each_minute_once():
+    inst = FXPIG_INSTRUMENTS["EURUSD"]
+    t = pd.Timestamp("2025-04-15 10:00", tz="UTC")
+    span = (t - pd.Timedelta(days=1), t + pd.Timedelta(days=1))
+    m = pd.Timedelta(minutes=1)
+
+    def grid(*windows):
+        return schedule_grid(inst, *span, closures=pd.DataFrame(windows, columns=["start", "end"]))
+
+    assert t in grid((t, t + 10 * m), (t, t + 10 * m))                           # the same 10 minutes listed twice
+    assert t in grid((t + 4 * m, t + 10 * m), (t, t + 6 * m))                    # overlapping, unsorted: 10 minutes
+    assert t not in grid((t, t + 6 * m), (t + 5 * m, t + 11 * m))                # overlapping: 11 minutes
+    assert t not in grid((t, t + 5 * m), (t + 5 * m, t + 11 * m))                # touching: 11 minutes
+
+
 def test_closures_move_the_forecast_and_live_equals_walk_forward(synthetic_panels, tmp_path):
     t = pd.Timestamp("2025-04-15 10:00", tz="UTC")
     closures = {"EURUSD": pd.DataFrame({"start": [t], "end": [t + pd.Timedelta(hours=6)]})}
@@ -211,15 +227,74 @@ def test_snapshots_are_atomic_and_partial_ones_are_skipped(synthetic_panels, tmp
     first.save(tmp_path)
     second = first.fit(synthetic_panels, as_of=ANCHOR)
     second.save(tmp_path)
-    second.save(tmp_path)                                    # a re-save of the same anchor replaces it
+    second.save(tmp_path)                                    # a re-save of the same anchor supersedes it
     partial = tmp_path / "20250428T0400Z"                    # an interrupted save of a later anchor
     partial.mkdir()
     (partial / "state.json").write_text("{", encoding="utf-8")
     hidden = tmp_path / ".20250428T0400Z.abc.tmp"
     hidden.mkdir()
-    assert [p.name for p in saved_states(tmp_path)] == ["20250303T0500Z", "20250331T0400Z"]
+    assert [p.name for p in saved_states(tmp_path)] == ["20250303T0500Z", "20250331T0400Z.1"]
+    assert not (tmp_path / "20250331T0400Z").exists()        # the superseded version is gone
     loaded = VolEngine.load(config, tmp_path)
     assert loaded.state.anchor == ANCHOR and loaded.previous.anchor == START.tz_convert("UTC")
     at = ANCHOR + pd.Timedelta(minutes=30)                   # forecast with the previous state after a restart
     assert len(loaded.forecast(synthetic_panels, at=at).frame) == 3
     assert due_anchor(at) == ANCHOR
+
+
+def test_an_interrupted_re_save_never_hides_the_anchor(synthetic_panels, tmp_path, monkeypatch):
+    """Interrupt a re-save before its publish and after it: the anchor stays loadable both times, and readers take the
+    newest complete version, never a superseded one as the previous state."""
+    config = VolConfig(symbols=("EURUSD",))
+    first = VolEngine(config).fit(synthetic_panels, as_of=START.tz_convert("UTC"))
+    first.save(tmp_path)
+    engine = first.fit(synthetic_panels, as_of=ANCHOR)
+    engine.save(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as m:                         # before the publish
+        m.setattr(state_module.Path, "rename", fail)
+        with pytest.raises(RuntimeError):
+            engine.save(tmp_path)
+    assert [p.name for p in saved_states(tmp_path)] == ["20250303T0500Z", "20250331T0400Z"]
+    with monkeypatch.context() as m:                         # after the publish, before the cleanup
+        m.setattr(state_module.shutil, "rmtree", fail)
+        with pytest.raises(RuntimeError):
+            engine.save(tmp_path)
+    assert (tmp_path / "20250331T0400Z").exists() and (tmp_path / "20250331T0400Z.1").exists()
+    assert [p.name for p in saved_states(tmp_path)] == ["20250303T0500Z", "20250331T0400Z.1"]
+    loaded = VolEngine.load(config, tmp_path)
+    assert loaded.state.anchor == ANCHOR and loaded.previous.anchor == START.tz_convert("UTC")
+    engine.save(tmp_path)                                    # the next save clears both earlier versions
+    assert [p.name for p in tmp_path.iterdir() if not p.name.startswith(".")] == ["20250303T0500Z",
+                                                                                   "20250331T0400Z.2"]
+    np.testing.assert_array_equal(VolState.load(tmp_path / "20250331T0400Z.2").fits["EURUSD"].har[Horizon.H1].beta,
+                                  engine.state.fits["EURUSD"].har[Horizon.H1].beta)
+
+
+def test_an_anchor_survives_an_interruption_at_every_step_of_a_re_save(synthetic_panels, tmp_path, monkeypatch):
+    """Fail the k-th filesystem rename or removal of a re-save, for every k: the anchor is loadable after each."""
+    engine = VolEngine(VolConfig(symbols=("EURUSD",))).fit(synthetic_panels, as_of=ANCHOR)
+    engine.save(tmp_path)
+    real_rename, real_rmtree = state_module.Path.rename, state_module.shutil.rmtree
+    for k in range(1, 6):
+        calls = {"n": 0}
+
+        def step(real):
+            def wrapped(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == k:
+                    raise RuntimeError("interrupted")
+                return real(*args, **kwargs)
+            return wrapped
+
+        with monkeypatch.context() as m:
+            m.setattr(state_module.Path, "rename", step(real_rename))
+            m.setattr(state_module.shutil, "rmtree", step(real_rmtree))
+            try:
+                engine.save(tmp_path)
+            except RuntimeError:
+                pass
+        assert [VolState.load(p).anchor for p in saved_states(tmp_path)] == [ANCHOR], k

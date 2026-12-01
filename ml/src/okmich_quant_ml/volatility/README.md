@@ -82,5 +82,8 @@ bar that closes at an anchor is forecast by the earlier state.
 ## Tests
 
 `ml/tests/volatility/`. The parity tests read the step 0 fixtures from `OKMICH_VOL_FIXTURES` (default
-`D:/data_dump/fixtures/volatility`) and skip when they are absent; the fixtures are not in the repository. The
-causality, live-equals-walk-forward, time and state contract tests run on synthetic data everywhere.
+`D:/data_dump/fixtures/volatility`) and skip when they are absent; the fixtures are not in the repository. Everything
+else runs on seeded synthetic data everywhere, CI included: causality, live equals walk-forward, the time and state
+contracts, and a regression snapshot (`snapshots/f1_synthetic.json`, 17 KB) of F1's walk-forward in both next-bar modes
+with closures. After an intended change to the numbers, regenerate it with
+`OKMICH_VOL_REGENERATE=1 pytest ml/tests/volatility/test_regression_snapshot.py` and review the JSON diff.

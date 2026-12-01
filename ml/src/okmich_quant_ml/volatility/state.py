@@ -2,7 +2,10 @@
 
 ``save`` writes ``<dir>/<anchor>/`` and keeps earlier anchors, so any past week can be replayed with the state that was
 live then. A snapshot is written into a hidden temporary folder and renamed into place once both files are on disk, so
-a reader sees a complete snapshot or none; an interrupted save leaves the earlier snapshots loadable.
+a reader sees a complete snapshot or none. A re-save of an anchor publishes a new version beside the existing one
+(``<anchor>.1``, ``<anchor>.2``, ...) and only then removes the superseded one, so the anchor stays loadable at every
+moment; readers take the newest complete version of each anchor. An interrupted save leaves every earlier snapshot
+loadable.
 """
 from __future__ import annotations
 
@@ -57,6 +60,8 @@ class VolState:
         header = {"schema_version": SCHEMA_VERSION, "code_version": self.code_version,
                   "anchor": self.anchor.isoformat(), "train_start": self.train_start.isoformat(),
                   "refit_index": self.refit_index, "config_hash": self.config_hash, "symbols": symbols}
+        existing = [p for p in root.iterdir() if p.is_dir() and _snapshot_key(p.name, name) is not None]
+        version = 1 + max(_snapshot_key(p.name, name) for p in existing) if existing else 0
         tmp = root / f".{name}.{uuid.uuid4().hex}.tmp"
         tmp.mkdir()
         with open(tmp / ARRAYS_FILE, "wb") as fh:
@@ -67,14 +72,10 @@ class VolState:
             fh.write(json.dumps(header, indent=1))
             fh.flush()
             os.fsync(fh.fileno())
-        final = root / name
-        if final.exists():                       # a re-save of the same anchor replaces the earlier snapshot
-            old = root / f".{name}.{uuid.uuid4().hex}.old"
-            final.rename(old)
-            tmp.rename(final)
-            shutil.rmtree(old)
-        else:
-            tmp.rename(final)
+        final = root / (name if version == 0 else f"{name}.{version}")
+        tmp.rename(final)                        # the publish: atomic, and earlier versions are still in place
+        for old in existing:                     # superseded versions of this anchor; a leftover is never read
+            shutil.rmtree(old, ignore_errors=True)
         return final
 
     @classmethod
@@ -97,11 +98,27 @@ class VolState:
                    header["config_hash"], fits, header.get("code_version", ""))
 
 
+def _snapshot_key(folder: str, anchor: str | None = None) -> int | None:
+    """The version of a snapshot folder name (``<anchor>`` is 0, ``<anchor>.<n>`` is n), or None when the name is not
+    a snapshot (of ``anchor``, when given)."""
+    base, _, version = folder.partition(".")
+    if folder.startswith(".") or (version and not version.isdigit()) or (anchor is not None and base != anchor):
+        return None
+    return int(version or 0)
+
+
 def saved_states(directory: Path) -> list[Path]:
-    """The complete snapshots under ``directory``, oldest first (temporary and partial folders are skipped)."""
+    """The newest complete snapshot of each anchor under ``directory``, oldest anchor first (temporary, partial and
+    superseded folders are skipped)."""
     root = Path(directory)
     if not root.is_dir():
         return []
-    return sorted(p for p in root.iterdir()
-                  if p.is_dir() and not p.name.startswith(".") and (p / STATE_FILE).is_file()
-                  and (p / ARRAYS_FILE).is_file())
+    newest: dict[str, tuple[int, Path]] = {}
+    for p in root.iterdir():
+        version = _snapshot_key(p.name)
+        if version is None or not (p.is_dir() and (p / STATE_FILE).is_file() and (p / ARRAYS_FILE).is_file()):
+            continue
+        anchor = p.name.partition(".")[0]
+        if anchor not in newest or version > newest[anchor][0]:
+            newest[anchor] = (version, p)
+    return [newest[a][1] for a in sorted(newest)]

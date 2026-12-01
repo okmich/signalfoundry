@@ -63,7 +63,8 @@ def train_start(anchor: pd.Timestamp, months: int = TRAIN_MONTHS) -> pd.Timestam
 
 
 def closure_windows(closures: pd.DataFrame | None) -> np.ndarray:
-    """The [start, end) closure windows as UTC nanoseconds, shape (n, 2)."""
+    """The [start, end) closure windows as UTC nanoseconds, shape (n, 2), sorted, with overlapping or touching windows
+    merged into one (a minute is closed once, however many windows list it)."""
     if closures is None or len(closures) == 0:
         return np.empty((0, 2), dtype=np.int64)
     missing = [c for c in ("start", "end") if c not in closures.columns]
@@ -75,11 +76,18 @@ def closure_windows(closures: pd.DataFrame | None) -> np.ndarray:
     out = np.c_[start.tz_convert("UTC").as_unit("ns").asi8, end.tz_convert("UTC").as_unit("ns").asi8]
     if (out[:, 1] <= out[:, 0]).any():
         raise ValueError("every closure window must end after it starts")
-    return out
+    out = out[np.argsort(out[:, 0], kind="stable")]
+    merged = [out[0].copy()]
+    for w0, w1 in out[1:]:
+        if w0 <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], w1)
+        else:
+            merged.append(np.array([w0, w1]))
+    return np.array(merged, dtype=np.int64)
 
 
 def _open_time(hours: pd.DatetimeIndex, windows: np.ndarray) -> np.ndarray:
-    """Nanoseconds of each hour [t, t + 1 h) outside the closure windows."""
+    """Nanoseconds of each hour [t, t + 1 h) outside the closure windows (merged, see ``closure_windows``)."""
     t0 = hours.as_unit("ns").asi8
     t1 = t0 + HOUR.value
     closed = np.zeros(len(hours), dtype=np.int64)
