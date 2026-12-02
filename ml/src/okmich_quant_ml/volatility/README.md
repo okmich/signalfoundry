@@ -122,7 +122,8 @@ weight held from then on, `effective_at` when it took effect), not `target`'s ro
 filled in part is not a position. `decision.frame` is the live system's to keep for its own records.
 
 `walk_forward` returns the books as well: `wf.book` (per symbol and bar: weight held, P&L, variance, cost, |Δw|),
-`wf.weekly` (per week: realised variance, q, tracking loss, P&L, cost, net, turnover) and `wf.decisions`, every
+`wf.weekly` (per week: realised variance, q, tracking loss, P&L, cost, net, turnover, its last bar `end`) and
+`wf.decisions`, every
 decision or check in the shape of `target`'s rows: `decision_bar`, `target_w` (the rule's weight), `held_w` (held
 before), `next_w` (to hold from the next bar), `trade`, the forecast, σ*², the span model and `issued_at`. A book's
 `trade` is the instruction and `next_w` the weight to trade to.
@@ -156,9 +157,12 @@ every bar before that anchor then fails with `StateMismatchError` until the next
   non-finite (under a week of bars before the bar) is a failure too, not a NaN row. A missing or out-of-range clock
   value (`dst`, `ny_hour`, `weekday`, `week_open`) is a bad value like a missing `rv`: the profile reads that row as
   NaN, so it fails the F1 forecasts and the span forecasts whose rows hold it (a ridge input made from it counts as
-  missing, as any missing input does) and a refit whose training window holds it, never a decision for an earlier
-  bar. A missing `day` makes that row's session inputs missing for the ridge. The schedule reaches past a long
-  closure (up to 180 days) to the bars a forecast covers.
+  missing, as any missing input does) and a refit whose training window holds it, never a forecast of an earlier
+  bar. The ridge's session inputs take the New York hour and the trading day from the bar stamps, not from the
+  panel's columns, so their session keys stay in time order whatever a later row holds. A column in a nullable or
+  object dtype (`Int64`, `Float64`, `boolean`, `pd.NA`) is read as float64 with NaN for the missing values; a panel
+  in NumPy dtypes (`hourly_panel`'s) is read as it is. The schedule reaches past a long closure (up to 180 days) to
+  the bars a forecast covers.
 - **One symbol never stops the others.** A refit fits every symbol it can and names each other one, with the reason, in
   `state.skipped` (no panel, under 4 weeks of training bars, flat prices), and each ridge model it cannot fit in
   `state.ridge_skipped`; `fit` raises `PanelError` only when no symbol can be fitted. `forecast` and `target` return
@@ -285,16 +289,22 @@ every bar before that anchor then fails with `StateMismatchError` until the next
 `engine.monitor(panels, at, calendar, forecasts, positions)` reads the last 13 weeks of the forecast rows the live
 system kept (the frames of `forecast` results) and of its confirmed position changes (`symbol`, `w`, `effective_at`),
 or, without both, replays those weeks (the refits of those weeks, the book sized with the held states' σ*²). It reads
-them as they stood at `at`: rows issued and positions effective by then, scored on outcomes closed by then, so a
-monitor replayed at a past time sees what the live system had.
+everything as it stood at `at`: the state live then (freshness, σ*², the anchor a trip records), forecast rows issued
+and positions effective by then, outcomes closed by then, so a monitor replayed at a past time sees what the live
+system had. A time no held state was live for raises `StateMismatchError`. A report carries its time, `apply` and
+`save` keep it with the pauses, and a monitor at an earlier time raises `ValueError`: which pauses were in force
+then is not known.
 
-- **Late rows.** A forecast row issued after its bar's close (a late feed) still counts as evidence: its inputs are
-  fixed at its bar, so its outcome is never among them, the ridge and F1 in a pair read the same inputs, and the
-  thresholds were measured on every bar. Dropping late rows would cut the evidence exactly in feed outages, which
-  tend to be volatile. When to stop acting on a late row is the live system's call, not the monitor's.
-- **Positions.** A weight is held from the first bar not yet closed when it took effect: a fill just after a bar's
-  close holds from the next bar, as walk-forward's do; a fill inside a bar holds that whole bar at the new weight (the
-  panel has nothing finer); a fill during a closure holds from the reopen, the gap at the old weight.
+- **Which forecast scores.** A forecast row scores its outcome bar only when it was issued before that bar closed,
+  and of several such rows the latest issued. A row's own bars are fixed at its bar, but the release calendar, the
+  closures and late basket bars are read at the call, so a row issued after its outcome could carry a calendar
+  revised after the fact (an unscheduled event added afterwards). A late row issued in time still counts: dropping
+  those would cut the evidence exactly in feed outages, which tend to be volatile.
+- **Positions.** The gap of a bar (the move from the previous close to where its realised variance starts) is carried
+  by the weight held at the previous bar's close, so a change during a closure fills at the reopen. The rest of the
+  bar accrues evenly over its hour (the panel holds nothing finer), so changes inside a bar split it by time: variance
+  = w_gap²·gap² + mean over the hour of w² × (rv + hole_var). A change at a bar's open, the decision bar's close in a
+  continuous session, holds the whole bar, exactly walk-forward's fill.
 
 | monitor | value | flags when |
 |---|---|---|
@@ -308,7 +318,9 @@ daily book's 4-week median q, measured on this toolkit's own forecasts and books
 
 - **Enough history.** A week (7 days counted back from `at`) counts when at least 80% of its scheduled 1h outcomes
   have closed with both forecasts and a realised value (a paired score). The ridge monitor acts only with 12 of the 13
-  weeks counted, the book monitor with 4 weeks that held a position from their first bar; until then the action is
+  weeks counted, the book monitor with 4 weeks that held a position from their first bar and whose panel holds at
+  least 80% of their scheduled bars (a week of a few bars is a handful of squared returns: not biased, since the moves
+  across missing hours are in the next bar's gap, but far too noisy for a median of four); until then the action is
   `wait` and a pause stays as it is.
 - **Pause and clear.** Under `Fallback.AUTO` a tripped ridge monitor pauses the symbol's ridge (forecasts and the V3
   span go to F1, `reason` says so); the ridge is still computed while paused, so the monitor keeps scoring it. Every
@@ -324,10 +336,11 @@ daily book's 4-week median q, measured on this toolkit's own forecasts and books
 
 On the 25 FXPIG symbols: a refit with the default forecasters takes about 1.5 s at an α-tuning anchor (about 3 s with
 V3 books on the indices and silver and gold, whose α is tuned on the fit side first; a cold start mid-cycle also
-refits the cycle's first anchor). A live `forecast` with F2 at 1h and 4h takes a median of about 86-95 ms and a live
-`target` (V3 on indices and metals, V1 elsewhere) about 51-64 ms, against the 100 ms the live path is held to; these
-are medians of 30 warmed calls on the development machine (Windows 11, 2026-12-02) and vary by host and load, so
-measure on the deployment host before relying on the margin. A 16-month walk-forward with V3 books takes about a
+refits the cycle's first anchor). A live `forecast` with F2 at 1h and 4h takes a median of about 86-100 ms and a
+live `target` (V3 on indices and metals, V1 elsewhere) about 51-68 ms, against the 100 ms the live path is held to;
+these are medians of 30 warmed calls on the development machine (Windows 11, 2026-12-02), across runs at different
+load, so the forecast's margin is thin there. Another runner measured 281 ms and 203 ms; measure on the deployment
+host before relying on the gate. A 16-month walk-forward with V3 books takes about a
 minute. Each hour's clock fields are computed once per process (`clock.py`), and a live decision reads only the rows
 it needs.
 
@@ -337,9 +350,10 @@ it needs.
 contracts, the calendar rules and the fallback, the books' decisions, live `target` equal to walk-forward (daily,
 weekly and band books), the catch-up and no second trade on an executed decision, the book accounting across a reopen
 and across a missing bar inside an hour on known prices, the ridge's one cutoff and fit-side preprocessing on
-staggered histories, the monitors with a pause and its clear on a newer state's evidence, rows issued after the
-monitor's time left out, the book monitor on confirmed positions, bad clock values scoped to what reads them, a
-declared bar size, a schema upgrade's state folder, the hour clock and the causal span rule, and three regression
+staggered histories, the monitors with a pause and its clear on a newer state's evidence, which forecast row scores
+an outcome, a monitor at a past time, the book monitor on confirmed positions split by time and on covered weeks only,
+bad clock values (NaN and pandas NA) scoped to what reads them and never changing an earlier forecast, a declared bar
+size, a schema upgrade's state folder, the hour clock and the causal span rule, and three regression
 snapshots: `snapshots/f1_synthetic.json` (17 KB, F1's walk-forward in both next-bar modes
 with closures), `snapshots/ridge_synthetic.json` (8 KB, F2 and F3 across two α retunes and three reuses) and
 `snapshots/books_synthetic.json` (V3 and weekly V1 on the schedule with closures). After an intended change to the

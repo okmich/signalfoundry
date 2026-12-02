@@ -51,7 +51,7 @@ EXTENDED_COLUMNS = ("ln_rs_neg", "ln_rs_pos", "ln_rs_neg_day", "jump_share", "ju
                     "cross_day")
 B3_COLUMNS = HAR_COLUMNS + SESSION_CALENDAR_COLUMNS + SESSION_STATE_COLUMNS + EXTENDED_COLUMNS
 CLASS_COLUMNS = tuple(f"class_{c}" for c in AssetClass if c is not AssetClass.CRYPTO)   # crypto is the base
-B3_INPUTS = ("rv", "rs_neg", "rs_pos", "bpv", "rq", "parkinson", "ny_hour", "day")
+B3_INPUTS = ("rv", "rs_neg", "rs_pos", "bpv", "rq", "parkinson")    # the clock comes from the stamps
 
 
 def next_rows(index: pd.DatetimeIndex, k: int) -> np.ndarray:
@@ -179,9 +179,6 @@ def session_state(ny_hour: np.ndarray, day: np.ndarray, values: np.ndarray, nxt_
     if not n:
         return np.zeros((0, 3))
     day_num = _day_number(day)
-    missing_day = day_num == np.iinfo(np.int64).min                      # NaT: the row reads as a missing value
-    if missing_day.any():
-        values = np.where(missing_day, np.nan, np.asarray(values, dtype=np.float64))
     key = day_num * 4 + _bucket_code(ny_hour)          # (trading day, bucket), increasing through time
     starts = np.r_[True, key[1:] != key[:-1]]
     instance = np.cumsum(starts) - 1
@@ -322,7 +319,8 @@ def b3_matrix(work: pd.DataFrame, s: np.ndarray, floor_star: float, instrument: 
     har = har_features(rv_star, instrument, floor_star) if har is None else har
     clock = _Clock.of(nxt[:, :4])
     cal = session_calendar(nxt, holidays, clock)
-    state = session_state(work["ny_hour"].to_numpy(), work["day"].to_numpy(), rv_star, nxt[:, 0], floor_star, clock)
+    ny_hour, day = HOUR_CLOCK.hour_and_day(work.index.as_unit("ns").asi8)   # from the stamps: keys in time order
+    state = session_state(ny_hour, day, rv_star, nxt[:, 0], floor_star, clock)
     ext = extended(work, s, instrument, floor_star, har[:, 0], nxt, releases, cross_now, cross_day)
     return np.c_[har, cal, state, ext]
 

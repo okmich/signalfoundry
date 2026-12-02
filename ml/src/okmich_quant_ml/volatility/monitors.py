@@ -9,7 +9,9 @@
   4 weeks with a QLIKE no worse than F1's over them: evidence from the new model, on the window the threshold was
   calibrated for. Short of that history the monitor waits.
 - **Book on target:** the rolling 4-week median of the weekly risk ratio q of the positions actually held (the
-  confirmed fills, not the instructions), over the weeks the book held a position from their start. Outside the class
+  confirmed fills, not the instructions), over the weeks the book held a position from their start and whose panel
+  holds at least 80% of their scheduled bars (a week of a few bars is one or two squared returns: unbiased, since the
+  moves across missing hours are in the next bar's gap, but far too noisy for a median of four). Outside the class
   band (fx 0.831-1.059, index 0.794-1.095, metal 0.857-1.115, crypto 0.859-1.045) it flags: check the fills, the feed
   and the clock before the model. With fewer than 4 such weeks it waits.
 - **State freshness:** the last refit older than 35 days flags; older than two refit periods raises
@@ -21,10 +23,11 @@ FXPIG symbols (11 FX, 5 indices, silver) and, for crypto, on BTC and ETH: the ri
 book (V1). The metal values rest on silver alone.
 
 The monitors read the forecast rows and the confirmed position changes the live system kept and passes in, as they
-stood at the monitor's time (rows issued, positions effective by then); where it keeps them is its own business. A
-forecast issued late still counts: its inputs are fixed at its bar, the ridge and F1 in a pair read the same ones, and
-the thresholds were measured on every bar. Whether to act on a late row is an execution question, not evidence about
-the model.
+stood at the monitor's time (rows issued, positions effective by then), with the state live then; where the live
+system keeps them is its own business. A forecast row is evidence only when it was issued before its outcome bar
+closed: its bars are fixed at its bar, but the release calendar, the closures and late basket bars are read at the
+call, so a row issued after the outcome could carry a calendar revised after the fact. Of the rows eligible for one
+outcome, the latest issued is scored.
 """
 from __future__ import annotations
 
@@ -70,10 +73,12 @@ class Action(enum.StrEnum):
 @dataclass(frozen=True)
 class MonitorReport:
     """``flags``: one row per symbol and monitor (``FLAG_COLUMNS``); ``paused``: the symbols on F1 because the ridge
-    monitor tripped, with the anchor of the state live when it did (a later refit's clear lifts it)."""
+    monitor tripped, with the anchor of the state live when it did (a later refit's clear lifts it); ``at``: the time
+    the monitors were run at, from which the pauses hold."""
 
     flags: pd.DataFrame
     paused: Mapping[str, pd.Timestamp] = field(default_factory=dict)
+    at: pd.Timestamp | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "paused", MappingProxyType(dict(self.paused)))
@@ -123,6 +128,16 @@ def counted_weeks(outcomes: pd.DatetimeIndex, scored: pd.DatetimeIndex, at: pd.T
     scheduled = np.bincount(week_of(outcomes), minlength=weeks)
     got = np.bincount(week_of(scored[scored.isin(outcomes)]), minlength=weeks)
     return int(((scheduled > 0) & (got >= WEEK_COVERAGE * scheduled)).sum())
+
+
+def week_coverage(start: pd.DatetimeIndex, end: pd.DatetimeIndex, kept: pd.DatetimeIndex,
+                  scheduled: pd.DatetimeIndex) -> np.ndarray:
+    """Per book week, bars in (start, end]: the share of its ``scheduled`` bars (opens) that are among the ``kept``
+    ones; 0 for a week without a scheduled bar."""
+    on = kept[kept.isin(scheduled)]
+    n = scheduled.searchsorted(end, side="right") - scheduled.searchsorted(start, side="right")
+    got = on.searchsorted(end, side="right") - on.searchsorted(start, side="right")
+    return np.where(n > 0, got / np.maximum(n, 1), 0.0)
 
 
 def book_q(weekly: pd.DataFrame) -> float:

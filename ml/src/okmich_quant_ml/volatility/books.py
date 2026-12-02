@@ -415,11 +415,62 @@ def simulate(panel: pd.DataFrame, rows: np.ndarray, w: np.ndarray, rate: np.ndar
                          "var": before ** 2 * gap ** 2 + after ** 2 * rv, "cost": cost, "dw": moved}, index=panel.index)
 
 
+def held_book(panel: pd.DataFrame, effective: np.ndarray, w: np.ndarray, rate: np.ndarray) -> pd.DataFrame:
+    """``simulate``'s columns for positions actually held: weight ``w[j]`` from ``effective[j]`` (UTC nanoseconds,
+    ascending) until the next change.
+
+    A bar's ``gap`` (the move from the previous close to where its realised variance starts) is carried by the weight
+    held at the previous bar's close, so a change after that close, during a closure, fills at the reopen. The rest of
+    the bar's return and its variance accrue evenly over its hour, the panel holding nothing finer, so changes inside a
+    bar split it by time: P&L = w_gap·gap + mean(w)·(ret - gap) and variance = w_gap²·gap² + mean(w²)·(rv + hole_var),
+    the means over the hour. A change exactly at a bar's open, the decision bar's close in a continuous session, holds
+    the whole bar, as ``simulate``'s fills do. ``w`` is the weight at the bar's close; NaN until the first change,
+    flat before it inside its bar. Cost: |Δw| × ``rate`` of the bar the change falls in (or fills at); the first
+    position is free."""
+    opens = panel.index.as_unit("ns").asi8
+    n, hour = len(opens), HOUR.value
+    t = np.asarray(effective, dtype=np.int64)
+    w = np.asarray(w, dtype=np.float64)
+    if not len(t):
+        nan = np.full(n, np.nan)
+        return pd.DataFrame({"w": nan, "pnl": nan, "var": nan, "cost": np.zeros(n), "dw": np.zeros(n)},
+                            index=panel.index)
+    closes = opens + hour
+    prev_close = np.r_[opens[:1], closes[:-1]]
+    j_open = np.searchsorted(t, opens, side="right") - 1                # the change in force at the bar's open
+    j_close = np.searchsorted(t, closes, side="left") - 1               # the last change before its close
+    j_gap = np.searchsorted(t, prev_close, side="left") - 1             # in force before the previous close
+    w_open = np.where(j_open >= 0, w[np.maximum(j_open, 0)], 0.0)
+    m1, m2 = w_open.copy(), w_open ** 2
+    for k in np.flatnonzero(j_close > j_open):                          # changes inside the bar: split it by time
+        inside = slice(j_open[k] + 1, j_close[k] + 1)
+        share = np.diff(np.r_[opens[k], t[inside], closes[k]]) / hour
+        held = np.r_[w_open[k], w[inside]]
+        m1[k], m2[k] = share @ held, share @ held ** 2
+    started = closes > t[0]                                             # the bar ends after the first change
+    w_gap = np.where(j_gap >= 0, w[np.maximum(j_gap, 0)], 0.0)
+    gap = np.nan_to_num(panel["gap"].to_numpy(dtype=np.float64), nan=0.0)
+    ret = panel["ret"].to_numpy(dtype=np.float64)
+    rv = panel["rv"].to_numpy(dtype=np.float64) + panel["hole_var"].to_numpy(dtype=np.float64)
+    cost, moved = np.zeros(n), np.zeros(n)
+    dw = np.abs(np.diff(np.r_[w[0], w]))
+    bar = np.searchsorted(opens, t - hour, side="right")                # the first bar not closed by the change
+    keep = bar < n
+    np.add.at(cost, bar[keep], np.where(dw[keep] > 0, dw[keep] * rate[bar[keep]], 0.0))
+    np.add.at(moved, bar[keep], dw[keep])
+    w_end = np.where(j_close >= 0, w[np.maximum(j_close, 0)], np.nan)
+    nan = np.full(n, np.nan)
+    return pd.DataFrame({"w": np.where(started, w_end, nan),
+                         "pnl": np.where(started, w_gap * gap + m1 * (ret - gap), nan),
+                         "var": np.where(started, w_gap ** 2 * gap ** 2 + m2 * rv, nan),
+                         "cost": cost, "dw": moved}, index=panel.index)
+
+
 def weekly(book: pd.DataFrame, week_rows: np.ndarray, target_week_var: float | np.ndarray) -> pd.DataFrame:
     """Week k = bars in (week_rows[k], week_rows[k + 1]]: realised variance, q = sqrt(variance / target), tracking loss
-    (ln q)², P&L, cost, net and turnover. A week whose first bar holds no position yet (before the first decision) is
-    left out; a week with a trade at an unknown cost has cost and net NaN. ``target_week_var``: one σ*² for every week,
-    or one per week_rows entry."""
+    (ln q)², P&L, cost, net, turnover and ``end``, the week's last bar. A week whose first bar holds no position yet
+    (before the first decision) is left out; a week with a trade at an unknown cost has cost and net NaN.
+    ``target_week_var``: one σ*² for every week, or one per week_rows entry."""
     c = book[["var", "pnl", "cost", "dw"]].fillna(0.0).cumsum()
     unknown = np.r_[0, np.cumsum(np.isnan(book["cost"].to_numpy(dtype=np.float64)))]   # a trade at an unknown spread
     a, b = week_rows[:-1], week_rows[1:]
@@ -432,6 +483,7 @@ def weekly(book: pd.DataFrame, week_rows: np.ndarray, target_week_var: float | n
     with np.errstate(divide="ignore"):
         out["loss"] = np.log(out["q"]) ** 2                    # infinite for a week held flat (q = 0)
     out["net"] = out["pnl"] - out["cost"]
+    out["end"] = book.index[b]
     return out.rename(columns={"dw": "turnover"})
 
 

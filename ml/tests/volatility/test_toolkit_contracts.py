@@ -17,7 +17,7 @@ from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, BookConfig, BookKind,
                                         PanelError, ReleaseCalendar, SpanForecaster, StateMismatchError,
                                         StateVersionError, TargetMode, VolConfig, VolEngine, hourly_panel,
                                         hourly_panels, saved_states)
-from okmich_quant_ml.volatility.books import simulate, span_sum, span_window, weekly, with_gap
+from okmich_quant_ml.volatility.books import held_book, simulate, span_sum, span_window, weekly, with_gap
 from okmich_quant_ml.volatility.forecasters import fit_ridge_prep, ridge_cutoff
 from okmich_quant_ml.volatility.inputs import ridge_rows
 from okmich_quant_ml.volatility.panel import five_minute_bars
@@ -184,6 +184,30 @@ def test_a_move_across_a_missing_bar_inside_a_kept_hour_is_in_the_books_variance
     assert path["var"].iloc[k] == pytest.approx(4.0 * g ** 2, rel=1e-12)
 
 
+def test_held_positions_split_a_bar_by_time_and_match_the_backtest_fills():
+    """Changes at the decision bars' closes are ``simulate``'s fills, to the bit. A change 15 minutes into the bar
+    after a gap: the gap at the old weight, the rest split 1/4 and 3/4. A change during a closure fills at the reopen:
+    the gap at the old weight, the whole bar at the new one."""
+    idx = pd.date_range("2025-04-15 18:00", periods=6, freq="h", tz="UTC")
+    g = np.log(1.10)
+    panel = pd.DataFrame({"ret": [np.nan, 0.01, -0.02, g + 0.003, 0.004, -0.001],
+                          "gap": [np.nan, 0.0, 0.0, g, 0.0, 0.0],
+                          "rv": [1e-6, 2e-6, 3e-6, 4e-6, 5e-6, 6e-6], "hole_var": 0.0, "close": 1.0}, index=idx)
+    rate = np.full(6, 1e-4)
+    w = np.array([0.5, 2.0])
+    back = simulate(panel, np.array([0, 2]), w, rate)
+    pd.testing.assert_frame_equal(held_book(panel, (idx[[0, 2]] + H).asi8, w, rate), back, check_exact=True)
+    split = held_book(panel, np.r_[(idx[0] + H).value, (idx[3] + pd.Timedelta(minutes=15)).value], w, rate)
+    assert split["var"].iloc[3] == pytest.approx(0.25 * g ** 2 + (0.25 * 0.25 + 0.75 * 4.0) * 4e-6, rel=1e-14)
+    assert split["pnl"].iloc[3] == pytest.approx(0.5 * g + (0.25 * 0.5 + 0.75 * 2.0) * 0.003, rel=1e-12)
+    assert split["w"].iloc[3] == 2.0 and split["cost"].iloc[3] == pytest.approx(1.5e-4, rel=1e-14)
+    assert split["var"].iloc[2] == pytest.approx(0.25 * 3e-6, rel=1e-14)
+    shut = panel.drop(idx[[2]]).set_axis(idx[[0, 1]].append(idx[[3, 4, 5]] + pd.Timedelta(hours=3)))
+    during = held_book(shut, np.r_[(idx[0] + H).value, (idx[2] + pd.Timedelta(hours=2)).value], w, np.full(5, 1e-4))
+    assert during["var"].iloc[2] == pytest.approx(0.25 * g ** 2 + 4.0 * 4e-6, rel=1e-14)
+    assert during["pnl"].iloc[2] == pytest.approx(0.5 * g + 2.0 * 0.003, rel=1e-12)
+
+
 # -- FIXED_ANNUAL annualises on the schedule ----------------------------------------------------------------------
 def test_a_fixed_annual_target_counts_the_scheduled_decisions(synthetic_panels):
     short = {"BTCUSDT": synthetic_panels["BTCUSDT"].loc["2025-02-15":]}       # six weeks of history at the refit
@@ -237,34 +261,61 @@ def test_a_bad_rv_spoils_only_what_reads_it(synthetic_panels):
     assert np.isfinite(out[200:400 - 169]).all()                             # the spans after it are whole again
 
 
-def test_a_bad_clock_value_fails_only_what_reads_it(synthetic_panels, synthetic_calendar):
-    """A missing New York hour in BTCUSDT's latest bar fails BTCUSDT alone, with ``PanelError``, in ``forecast`` and
-    ``target`` (the ridge's too); one after ``at`` is never read, so the rows at ``at`` are unchanged; one in the
-    training window skips the symbol at the refit."""
+def _with_hour(panels: dict, symbol: str, row: int, value, dtype: str = "float64") -> dict:
+    """``panels`` with ``symbol``'s ny_hour at ``row`` set to ``value``, the column in ``dtype``."""
+    hours = panels[symbol]["ny_hour"].astype(dtype if dtype != "object" else "float64").astype(dtype).copy()
+    hours.iloc[row] = value
+    return {**panels, symbol: panels[symbol].assign(ny_hour=hours)}
+
+
+@pytest.mark.parametrize(("value", "dtype"), [(np.nan, "float64"), (pd.NA, "object"), (pd.NA, "Int64")],
+                         ids=["float NaN", "object pd.NA", "Int64 pd.NA"])
+def test_a_bad_clock_value_fails_only_what_reads_it(synthetic_panels, synthetic_calendar, value, dtype):
+    """A missing New York hour in BTCUSDT's latest bar, as float NaN or as pandas NA, fails BTCUSDT alone, with
+    ``PanelError``, in ``forecast`` and ``target`` (the ridge's too); one after ``at`` is never read, so the rows at
+    ``at`` are unchanged; one in the training window skips the symbol at the refit."""
     at = pd.Timestamp("2025-04-15 14:05", tz="UTC")
     btc = synthetic_panels["BTCUSDT"]
     latest = int(btc.index.searchsorted(at - H, side="right")) - 1
-
-    def with_hour(row: int, value: float) -> dict:
-        hours = btc["ny_hour"].to_numpy(dtype=np.float64).copy()
-        hours[row] = value
-        return {**synthetic_panels, "BTCUSDT": btc.assign(ny_hour=hours)}
-
     engine = VolEngine(books_config()).fit(synthetic_panels, as_of=ANCHOR)
-    bad = with_hour(latest, np.nan)
+    bad = _with_hour(synthetic_panels, "BTCUSDT", latest, value, dtype)
     f, d = engine.forecast(bad, at=at), engine.target(bad, {}, at=at)
     assert set(f.frame["symbol"]) == {"EURUSD"} and isinstance(f.failed["BTCUSDT"], PanelError)
     assert set(d.frame["symbol"]) == {"EURUSD"} and isinstance(d.failed["BTCUSDT"], PanelError)
     ridge = VolEngine(ridge_config()).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
     rf = ridge.forecast(bad, at=at, calendar=synthetic_calendar)
     assert set(rf.frame["symbol"]) == {"EURUSD"} and isinstance(rf.failed["BTCUSDT"], PanelError)
-    later = with_hour(latest + 3, 99.0)
+    later = _with_hour(synthetic_panels, "BTCUSDT", latest + 3, value, dtype)
     pd.testing.assert_frame_equal(engine.forecast(later, at=at).frame, engine.forecast(synthetic_panels, at=at).frame)
     pd.testing.assert_frame_equal(engine.target(later, {}, at=at).frame,
                                   engine.target(synthetic_panels, {}, at=at).frame)
-    inside = with_hour(int(btc.index.searchsorted(pd.Timestamp("2024-12-10", tz="UTC"))), np.nan)
+    inside = _with_hour(synthetic_panels, "BTCUSDT", int(btc.index.searchsorted(pd.Timestamp("2024-12-10", tz="UTC"))),
+                        value, dtype)
     state = VolEngine(books_config()).fit(inside, as_of=ANCHOR).state
     assert "BTCUSDT" in state.skipped and "EURUSD" in state.fits
+
+
+def test_bad_clock_values_after_a_bar_never_change_its_ridge_forecast(synthetic_panels, synthetic_calendar):
+    """Walk-forward with F2/F3, the panels corrupted from 16 April on (a missing trading day, a pandas NA hour, an
+    hour out of range, a missing rv): every forecast of an earlier bar is unchanged, to the bit, and the call never
+    stops on them."""
+    cut = pd.Timestamp("2025-04-16", tz="UTC")
+    btc, eur = synthetic_panels["BTCUSDT"], synthetic_panels["EURUSD"]
+    days = btc["day"].to_numpy().copy()
+    days[btc.index.searchsorted(cut + pd.Timedelta(days=1, hours=10))] = np.datetime64("NaT")
+    rv = eur["rv"].to_numpy().copy()
+    rv[eur.index.searchsorted(cut + pd.Timedelta(days=2))] = np.nan
+    bad = {"BTCUSDT": btc.assign(day=days), "EURUSD": eur.assign(rv=rv)}
+    bad = _with_hour(bad, "EURUSD", int(eur.index.searchsorted(cut + pd.Timedelta(hours=14))), pd.NA, "object")
+    bad = _with_hour(bad, "BTCUSDT", int(btc.index.searchsorted(cut + pd.Timedelta(days=2, hours=3))), 99.0)
+    run = VolEngine(ridge_config())
+    end = pd.Timestamp("2025-04-20", tz=NY)
+    want = run.walk_forward(synthetic_panels, ANCHOR, end, calendar=synthetic_calendar).forecasts.frame
+    got = run.walk_forward(bad, ANCHOR, end, calendar=synthetic_calendar).forecasts.frame
+    before = (want["bar"] < cut).to_numpy()
+    assert before.sum() > 1000 and (want.loc[before, "model"] != "har_seasonal").any()
+    pd.testing.assert_frame_equal(got[(got["bar"] < cut).to_numpy()].reset_index(drop=True),
+                                  want[before].reset_index(drop=True), check_exact=True)
 
 
 # -- one ridge cutoff, fit-side preprocessing -----------------------------------------------------------------------
