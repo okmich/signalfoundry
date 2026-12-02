@@ -178,7 +178,7 @@ def test_a_symbol_without_a_ridge_fit_falls_back(synthetic_panels, synthetic_cal
     engine = VolEngine(ridge_config()).fit(panels, as_of=ANCHOR, calendar=synthetic_calendar)
     assert "BTCUSDT" not in engine.state.own and "BTCUSDT" in engine.state.ridge_skipped
     # BTCUSDT was EURUSD's only other basket symbol: the cross-asset input is missing on every row, no fit row is
-    # complete, so the pooled fit is skipped too (the study drops incomplete fit rows)
+    # complete, so the pooled fit is skipped too (incomplete fit rows are dropped)
     assert engine.state.pooled is None and "finite ridge fit rows" in engine.state.ridge_skipped["pooled"]
     rows = _ridge_rows(engine.forecast(panels, at=pd.Timestamp("2025-04-15 08:30", tz="UTC"),
                                        calendar=synthetic_calendar).frame)
@@ -248,12 +248,13 @@ def trio_config(fallback: Fallback = Fallback.AUTO) -> VolConfig:
 
 @pytest.fixture(scope="module")
 def trio(synthetic_panels):
-    """The three symbols, BTCUSDT from exactly 4 weeks before the grid anchor 2025-03-03: F1 but no F3 window there,
-    an F3 window from the next anchor on."""
+    """The three symbols, BTCUSDT from 2024-12-30: F1 at the grid anchor 2025-03-03 but one week of bars before that
+    anchor's ridge cutoff (2025-01-07; a pool member needs 4), so no F3 there; an F3 from the next anchor on (cutoff
+    2025-02-04, five weeks)."""
     gbp = hourly_panel(synthetic_five_minute("2024-01-01", "2025-07-01", seed=5), FXPIG_INSTRUMENTS["GBPUSD"])
     btc = synthetic_panels["BTCUSDT"]
     return {"EURUSD": synthetic_panels["EURUSD"], "GBPUSD": gbp,
-            "BTCUSDT": btc[btc.index >= FIRST - pd.Timedelta(days=28)]}
+            "BTCUSDT": btc[btc.index >= pd.Timestamp("2024-12-30", tz="UTC")]}
 
 
 def test_raise_fails_only_that_symbol_in_walk_forward(trio, synthetic_calendar):
@@ -334,7 +335,7 @@ def test_alpha_tuning_needs_finite_calibration_targets():
         fit_ridge(x, y, fit_rows, cal_rows, ("a", "b", "c", "d"))
 
 
-# -- the user's review of step 3 --------------------------------------------------------------------------------------
+# -- per-origin calendar coverage and α across a cycle ----------------------------------------------------------------
 def test_coverage_is_decided_per_origin_so_a_longer_run_changes_nothing_earlier(synthetic_panels, synthetic_calendar):
     """The release calendar ends 2025-05-01: origins whose next trading day it covers stay on ridge, later ones fall
     back one by one, and a run ending earlier gives the same earlier rows."""

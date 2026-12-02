@@ -1,4 +1,4 @@
-"""B3: the 42 inputs of the ridge forecasters (spec §3.3), in the study's column names and order.
+"""B3: the 42 inputs of the ridge forecasters, in a fixed column order (``B3_COLUMNS``).
 
 - B1 (3): the F1 inputs, HAR on RV* = RV / S.
 - Session calendar (22), about the next bar: its New York session bucket, the share of the next bar and the next four
@@ -6,13 +6,13 @@
   holiday flags for its trading day.
 - Session state (3): ln mean RV* so far in the current session, in the previous session and in the same session the
   trading day before the next bar's. A session instance is a run of consecutive bars sharing (trading day, bucket).
-- Extended (14): semivariances, jump share and HARQ (with day means where the study had them), Parkinson*, release
+- Extended (14): semivariances, jump share and HARQ (some with their day means), Parkinson*, release
   counts in the next 1, 4 and day bars, a major release in the next day, and the cross-asset factor (mean ln RV* of the
   factor basket at the same UTC hour, own symbol left out) with its day mean.
 
 Every input at row t uses rows <= t, except facts about the next bars, which are known in advance: their opens, clock,
 holidays and scheduled releases. Which bars are next is the caller's ``nxt`` matrix: the next kept rows of the panel
-(``next_rows``: the study's convention, and the training rows' in both modes) or the trading schedule
+(``next_rows``, also the training rows' convention in both modes) or the trading schedule
 (``ScheduleGrid.next_opens``: live).
 """
 from __future__ import annotations
@@ -26,8 +26,8 @@ import pandas as pd
 from okmich_quant_core.market_session import Centre, SessionBucket
 from okmich_quant_ml.volatility.calendar import HolidayCentre, HolidayDates, ReleaseCalendar
 from okmich_quant_ml.volatility.clock import HOUR_CLOCK
-from okmich_quant_ml.volatility.forecasters import (CAL_SHARE, HAR_COLUMNS, MIN_TRAIN_WEEKS, RIDGE_HORIZONS, SymbolFit,
-                                                    forward_sum, har_features, trailing_mean)
+from okmich_quant_ml.volatility.forecasters import (HAR_COLUMNS, MIN_TRAIN_WEEKS, RIDGE_HORIZONS, RidgePrep,
+                                                    forward_sum, har_features, split_at, trailing_mean)
 from okmich_quant_ml.volatility.instruments import AssetClass, Instrument
 from okmich_quant_ml.volatility.profile import SeasonalProfile
 from okmich_quant_ml.volatility.schedule import HOUR, train_start
@@ -51,7 +51,7 @@ EXTENDED_COLUMNS = ("ln_rs_neg", "ln_rs_pos", "ln_rs_neg_day", "jump_share", "ju
                     "cross_day")
 B3_COLUMNS = HAR_COLUMNS + SESSION_CALENDAR_COLUMNS + SESSION_STATE_COLUMNS + EXTENDED_COLUMNS
 CLASS_COLUMNS = tuple(f"class_{c}" for c in AssetClass if c is not AssetClass.CRYPTO)   # crypto is the base
-B3_INPUTS = ("rv", "rs_neg", "rs_pos", "bpv", "rq", "parkinson", "ny_hour", "day")
+B3_INPUTS = ("rv", "rs_neg", "rs_pos", "bpv", "rq", "parkinson")    # the clock comes from the stamps
 
 
 def next_rows(index: pd.DatetimeIndex, k: int) -> np.ndarray:
@@ -238,14 +238,18 @@ def extended(work: pd.DataFrame, s: np.ndarray, instrument: Instrument, floor_st
 
 
 def basket_star(panels: Mapping[str, pd.DataFrame], profiles: Mapping[str, SeasonalProfile], start: pd.Timestamp,
-                end: pd.Timestamp) -> dict[str, pd.Series]:
-    """RV* (RV over the symbol's own profile) of each basket symbol with a profile, on its rows in [start, end]."""
+                end: pd.Timestamp, keep_rows: tuple[pd.Timestamp, int] | None = None) -> dict[str, pd.Series]:
+    """RV* (RV over the symbol's own profile) of each basket symbol with a profile, on its rows in [start, end].
+    ``keep_rows`` (t, k): each symbol also keeps its last k rows before t, however far back an outage pushes them, so a
+    rolling mean over the basket's last day of hours before t is the full panel's."""
     out = {}
     for sym, profile in profiles.items():
         panel = panels.get(sym)
         if panel is None:
             continue
         lo, hi = panel.index.searchsorted(start), panel.index.searchsorted(end, side="right")
+        if keep_rows is not None:
+            lo = min(lo, max(int(panel.index.searchsorted(keep_rows[0])) - keep_rows[1], 0))
         rows = panel.iloc[lo:hi]
         if len(rows):
             out[sym] = pd.Series(rows["rv"].to_numpy(dtype=np.float64) / profile.expected(rows), index=rows.index)
@@ -315,7 +319,8 @@ def b3_matrix(work: pd.DataFrame, s: np.ndarray, floor_star: float, instrument: 
     har = har_features(rv_star, instrument, floor_star) if har is None else har
     clock = _Clock.of(nxt[:, :4])
     cal = session_calendar(nxt, holidays, clock)
-    state = session_state(work["ny_hour"].to_numpy(), work["day"].to_numpy(), rv_star, nxt[:, 0], floor_star, clock)
+    ny_hour, day = HOUR_CLOCK.hour_and_day(work.index.as_unit("ns").asi8)   # from the stamps: keys in time order
+    state = session_state(ny_hour, day, rv_star, nxt[:, 0], floor_star, clock)
     ext = extended(work, s, instrument, floor_star, har[:, 0], nxt, releases, cross_now, cross_day)
     return np.c_[har, cal, state, ext]
 
@@ -333,31 +338,32 @@ class RidgeRows:
     cal: np.ndarray
 
 
-def ridge_rows(panel: pd.DataFrame, fit: SymbolFit, anchor: pd.Timestamp, train_months: int,
-               star_by: Mapping[str, pd.Series], holidays: HolidayDates, releases: ReleaseCalendar,
-               cross: CrossFactor | None = None) -> RidgeRows | None:
-    """The training rows of the bars closed by ``anchor`` in the ``train_months`` before it (spec §3.4): origins end
-    one trading day before the anchor for every horizon; the last 15% are calibration rows, the fit rows end one trading
-    day before them. Inputs about the next bars use the next kept rows, the bars the targets sum. None with 4 weeks of
-    training bars or fewer. ``cross``: the cross-asset factor's series (``cross_factor_series``), when shared."""
-    inst = fit.instrument
+def ridge_rows(panel: pd.DataFrame, prep: RidgePrep, instrument: Instrument, anchor: pd.Timestamp, train_months: int,
+               cutoff: pd.Timestamp, star_by: Mapping[str, pd.Series], holidays: HolidayDates,
+               releases: ReleaseCalendar, cross: CrossFactor | None = None) -> RidgeRows | None:
+    """The training rows of the bars closed by ``anchor`` in the ``train_months`` before it, on the
+    symbol's fit-side preprocessing ``prep``: origins end one trading day before the anchor for every horizon; the fit
+    rows are those whose targets have closed by ``cutoff``, the calibration rows those from it on. Inputs about the next
+    bars use the next kept rows, the bars the targets sum. None with 4 weeks of training bars or fewer. ``cross``: the
+    cross-asset factor's series (``cross_factor_series``, on the fit-side basket profiles), when shared."""
     idx = panel.index
     pos_a = int(idx.searchsorted(anchor - HOUR, side="right"))
     train_lo = int(idx.searchsorted(train_start(anchor, train_months)))
-    week, day = inst.bars_per_week, inst.bars_per_day
+    week, day = instrument.bars_per_week, instrument.bars_per_day
     if pos_a - train_lo <= MIN_TRAIN_WEEKS * week:
         return None
     w0 = max(0, train_lo - week)
     work = panel.iloc[w0:pos_a]
-    s = fit.profile.expected(work)
-    now, day_mean = cross_asset_factor(inst.name, star_by, work.index, day, cross)
-    x = b3_matrix(work, s, fit.floor_star, inst, next_rows(work.index, day), holidays, releases, now, day_mean)
+    s = prep.profile.expected(work)
+    now, day_mean = cross_asset_factor(instrument.name, star_by, work.index, day, cross)
+    x = b3_matrix(work, s, prep.floor_star, instrument, next_rows(work.index, day), holidays, releases, now, day_mean)
     s_series = pd.Series(s, index=work.index)
     y = np.empty((len(work), len(RIDGE_HORIZONS)))
     for j, hz in enumerate(RIDGE_HORIZONS):
-        h = hz.bars(inst)
+        h = hz.bars(instrument)
         y[:, j] = np.log(np.maximum(forward_sum(work["rv"], h).to_numpy() / forward_sum(s_series, h).to_numpy(),
-                                    fit.floor_star))
+                                    prep.floor_star))
     train = np.arange(train_lo - w0, len(work) - day)
-    cut = train[0] + int((1 - CAL_SHARE) * len(train))
-    return RidgeRows(inst.name, inst, x, y, np.arange(train[0], cut - day), np.arange(cut, train[-1] + 1))
+    closed = np.arange(len(work)) + day < int(work.index.searchsorted(cutoff))     # the day-ahead target, the longest
+    fit, cal = split_at(work.index, train, closed, cutoff)
+    return RidgeRows(instrument.name, instrument, x, y, fit, cal)

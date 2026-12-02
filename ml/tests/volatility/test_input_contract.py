@@ -48,7 +48,7 @@ def test_spread_and_volume_are_optional(five):
 
 def test_finer_bars_are_aggregated_and_coarser_refused(five):
     rng = np.random.default_rng(3)
-    one = pd.DataFrame(index=pd.date_range("2025-01-06 00:00", "2025-01-10 21:55", freq="1min", tz="UTC"))
+    one = pd.DataFrame(index=pd.date_range("2025-01-06 00:00", "2025-01-10 21:59", freq="1min", tz="UTC"))
     one = one[~(one.index.tz_convert(NY).hour == 17)]
     close = 1.1 * np.exp(np.cumsum(2e-4 * rng.standard_normal(len(one))))
     one = one.assign(open=np.r_[1.1, close[:-1]], close=close)

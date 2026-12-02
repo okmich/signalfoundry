@@ -168,7 +168,7 @@ def test_a_closure_learned_later_cannot_rewrite_the_issued_forecast(synthetic_pa
 
 def test_scoring_uses_the_bars_the_forecast_covers(synthetic_panels):
     """Drop the scheduled 15:00 bar: under SCHEDULE the 14:00 one-step forecast was for 15:00, so it has no outcome and
-    16:00 has no surprise; under PANEL (the study) both refer to the next kept row."""
+    16:00 has no surprise; under PANEL both refer to the next kept row."""
     gap = pd.Timestamp("2025-04-15 15:00", tz="UTC")
     panels = {s: (p.drop(gap) if s == "EURUSD" else p) for s, p in synthetic_panels.items()}
     sched, panel_mode = _wf(panels), _wf(panels, NextBars.PANEL)
@@ -440,7 +440,7 @@ def test_an_anchor_survives_an_interruption_at_every_step_of_a_re_save(synthetic
         assert [VolState.load(p).anchor for p in saved_states(tmp_path)] == [ANCHOR], k
 
 
-# -- the user's review of step 3 --------------------------------------------------------------------------------------
+# -- malformed inputs, staleness and the basket ----------------------------------------------------------------------
 def test_a_malformed_panel_fails_only_its_symbol(synthetic_panels):
     config = VolConfig(symbols=tuple(synthetic_panels))
     broken = {**synthetic_panels, "EURUSD": synthetic_panels["EURUSD"].drop(columns=["rv"])}

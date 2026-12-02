@@ -212,7 +212,7 @@ flagged all 27 windows of the first FXPIG registry. Mechanical defects need no r
    `remediate --registry <csv> --dry-run`.
 
 Keep the CSV under version control, outside the market-data tree. The first FXPIG registry was deleted on 2026-11-11
-for a rebuild with this workflow. The vol horse race keeps its own frozen copy of the DROP rows in code.
+for a rebuild with this workflow.
 
 **MT5 safety (`fetch.py`):**
 - `MetaTrader5` is imported only when a fetch opens; nothing in this package imports `okmich_quant_mt5`.

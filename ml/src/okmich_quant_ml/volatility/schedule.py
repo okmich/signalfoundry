@@ -1,14 +1,14 @@
 """Time structure: the refit grid, the training window and which bars count as "next".
 
-Refit anchors sit every 28 days at Monday 00:00 New York on the study's grid (2025-03-03 + 28k days), so promoted
-forecasts match the study's. A refit trains on the 12 months before its anchor.
+Refit anchors sit every 28 days at Monday 00:00 New York on the grid 2025-03-03 + 28k days. A refit trains on the
+12 months before its anchor.
 
-Next bars (spec §2.6): every input about "the next h bars" (the profile sum S_{t,h} and the calendar inputs) uses the
+Next bars: every input about "the next h bars" (the profile sum S_{t,h} and the calendar inputs) uses the
 instrument's trading schedule under ``NextBars.SCHEDULE``: every hour except the roll hour and masked slots, Sunday
 18:00 → Friday 17:00 New York on non-crypto, every hour on crypto, less the venue closures the caller passes. That is
-known at the decision time. The study used the next kept rows of the panel, which also skip thin, dropped or
-holiday-closed hours; ``NextBars.PANEL`` reproduces it for parity with the study and is accepted by ``walk_forward``
-only.
+known at the decision time. ``NextBars.PANEL`` uses the next kept rows of the panel instead, which also skip thin,
+dropped or holiday-closed hours, so it reads which hours the panel kept after the fact; ``walk_forward`` alone
+accepts it.
 
 Closures are the caller's: venue holidays and early closes, as [start, end) windows (columns ``start`` and ``end``,
 timezone-aware). An hour leaves the schedule when fewer than 50 of its minutes are open (it could not reach the 10
@@ -38,7 +38,7 @@ LOOKBACK = pd.Timedelta(days=7)                   # and before the first, so eac
 
 class NextBars(enum.StrEnum):
     SCHEDULE = "schedule"            # causal: the instrument's trading schedule (live and research)
-    PANEL = "panel"                  # the study's convention: the next kept rows (walk-forward parity only)
+    PANEL = "panel"                  # the next kept rows of the panel (walk-forward only; reads kept hours)
 
 
 def anchors(start: pd.Timestamp, end: pd.Timestamp, refit_days: int = REFIT_DAYS,
@@ -80,7 +80,7 @@ def grid_anchor(index: int, refit_days: int = REFIT_DAYS, origin: pd.Timestamp =
 
 
 def train_start(anchor: pd.Timestamp, months: int = TRAIN_MONTHS) -> pd.Timestamp:
-    """First instant of the training window (the study subtracts calendar months from the UTC anchor)."""
+    """First instant of the training window: calendar months subtracted from the UTC anchor."""
     return anchor - pd.DateOffset(months=months)
 
 

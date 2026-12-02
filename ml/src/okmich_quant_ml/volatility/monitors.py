@@ -1,30 +1,39 @@
-"""The monitors (spec §3.9) and the live log they read.
+"""The monitors.
 
-- **Ridge still earning:** the rolling 13-week QLIKE of the configured ridge (F2, or F3) over F1's at 1h. Above the
-  class's test-window 95th percentile (fx 1.07, index 1.01, metal 0.98, crypto 0.99) it flags, and with
-  ``Fallback.AUTO`` the symbol switches to F1 (forecasts and the V3 span) until the monitor clears after a later refit.
-  The thresholds are percentiles of 13-week ratios, so the monitor acts only when the scored forecasts span at least
-  12 of the 13 weeks (a weekend or holiday at either edge allowed); until then it waits.
-- **Book on target:** the rolling 4-week median of the weekly risk ratio q, over the weeks the book held a position
-  from their start. Outside the class band (fx 0.83-1.06, index 0.79-1.10, metal 0.86-1.12, crypto 0.86-1.05) it
-  flags: check the feed and the clock before the model. With fewer than 4 such weeks it waits.
+- **Ridge still earning:** the 13-week QLIKE of the configured ridge (F2, or F3) over F1's at 1h, scored on the
+  scheduled 1h outcomes closed by the monitor's time. A week (7 days counted back from that time) counts when at least
+  80% of its scheduled outcomes have a paired score: both forecasts and the realised RV. With 12 of the 13 weeks
+  counted, a ratio above the class's test-window 95th percentile (fx 1.085, index 1.018, metal 1.064, crypto 0.991)
+  flags, and with ``Fallback.AUTO`` the symbol switches to F1 (forecasts and the V3 span). The pause clears when the
+  13-week ratio is back at or under the threshold and the forecasts of states newer than the pause count in at least
+  4 weeks with a QLIKE no worse than F1's over them: evidence from the new model, on the window the threshold was
+  calibrated for. Short of that history the monitor waits.
+- **Book on target:** the rolling 4-week median of the weekly risk ratio q of the positions actually held (the
+  confirmed fills, not the instructions), over the weeks the book held a position from their start and whose panel
+  holds at least 80% of their scheduled bars (a week of a few bars is one or two squared returns: unbiased, since the
+  moves across missing hours are in the next bar's gap, but far too noisy for a median of four). Outside the class
+  band (fx 0.831-1.059, index 0.794-1.095, metal 0.857-1.115, crypto 0.859-1.045) it flags: check the fills, the feed
+  and the clock before the model. With fewer than 4 such weeks it waits.
 - **State freshness:** the last refit older than 35 days flags; older than two refit periods raises
   ``StaleStateError``.
 
-The bands are step 0's, measured on the 17 symbols and, for crypto, on BTC and ETH over the test window.
+The thresholds and bands are measured on this toolkit's own forecasts and books over 2025-03-03 to 2026-10-29, on 17
+FXPIG symbols (11 FX, 5 indices, silver) and, for crypto, on BTC and ETH: the ridge's as the 95th percentile of every
+13-week window's ratio pooled per class, the book's as the 5th-95th percentiles of the 4-week median q of the daily
+book (V1). The metal values rest on silver alone.
 
-``ForecastLog`` keeps every forecast and book decision next to the state, one parquet file a month per kind, so the
-monitors read what was actually issued; without a log the engine replays the last 13 weeks, sizing the book with the
-held states' σ*².
+The monitors read the forecast rows and the confirmed position changes the live system kept and passes in, as they
+stood at the monitor's time (rows issued, positions effective by then), with the state live then; where the live
+system keeps them is its own business. A forecast row is evidence only when it was issued before its outcome bar
+closed: its bars are fixed at its bar, but the release calendar, the closures and late basket bars are read at the
+call, so a row issued after the outcome could carry a calendar revised after the fact. Of the rows eligible for one
+outcome, the latest issued is scored.
 """
 from __future__ import annotations
 
 import enum
-import os
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from types import MappingProxyType
 
 import numpy as np
@@ -33,12 +42,15 @@ import pandas as pd
 from okmich_quant_ml.volatility.instruments import AssetClass
 
 RIDGE_QLIKE_RATIO: Mapping[AssetClass, float] = MappingProxyType({
-    AssetClass.FX: 1.07, AssetClass.INDEX: 1.01, AssetClass.METAL: 0.98, AssetClass.CRYPTO: 0.99})
+    AssetClass.FX: 1.085, AssetClass.INDEX: 1.018, AssetClass.METAL: 1.064, AssetClass.CRYPTO: 0.991})
 BOOK_Q_BAND: Mapping[AssetClass, tuple[float, float]] = MappingProxyType({
-    AssetClass.FX: (0.83, 1.06), AssetClass.INDEX: (0.79, 1.10), AssetClass.METAL: (0.86, 1.12),
-    AssetClass.CRYPTO: (0.86, 1.05)})
+    AssetClass.FX: (0.831, 1.059), AssetClass.INDEX: (0.794, 1.095), AssetClass.METAL: (0.857, 1.115),
+    AssetClass.CRYPTO: (0.859, 1.045)})
 RIDGE_WINDOW = pd.Timedelta(weeks=13)
-RIDGE_MIN_SPAN = pd.Timedelta(weeks=12)       # the scored rows must span this much of the window to act on
+WEEK = pd.Timedelta(days=7)
+WEEK_COVERAGE = 0.80          # a week counts when this share of its scheduled 1h outcomes has a paired score
+RIDGE_MIN_WEEKS = 12          # counted weeks of the 13 before the ridge monitor acts
+FRESH_WEEKS = 4               # counted weeks of a newer state's forecasts before a pause clears (one refit period)
 BOOK_WEEKS = 4
 REFIT_FLAG_AGE = pd.Timedelta(days=35)
 FLAG_COLUMNS = ["symbol", "monitor", "value", "low", "high", "action"]
@@ -61,10 +73,12 @@ class Action(enum.StrEnum):
 @dataclass(frozen=True)
 class MonitorReport:
     """``flags``: one row per symbol and monitor (``FLAG_COLUMNS``); ``paused``: the symbols on F1 because the ridge
-    monitor tripped, with the anchor of the state live when it did (a later refit's clear lifts it)."""
+    monitor tripped, with the anchor of the state live when it did (a later refit's clear lifts it); ``at``: the time
+    the monitors were run at, from which the pauses hold."""
 
     flags: pd.DataFrame
     paused: Mapping[str, pd.Timestamp] = field(default_factory=dict)
+    at: pd.Timestamp | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "paused", MappingProxyType(dict(self.paused)))
@@ -97,65 +111,36 @@ def ridge_ratio(rows: pd.DataFrame) -> float:
     return float(ridge / f1) if f1 > 0 else float("nan")
 
 
-def scored_span(rows: pd.DataFrame) -> pd.Timedelta:
-    """Time from the first scored row's bar to the last one's (zero with fewer than two)."""
-    bars = pd.DatetimeIndex(rows["bar"])[_scored(rows)] if not rows.empty else pd.DatetimeIndex([])
-    return bars.max() - bars.min() if len(bars) > 1 else pd.Timedelta(0)
+def paired(rows: pd.DataFrame) -> pd.DataFrame:
+    """The rows with a paired score: a positive realised value and both forecasts."""
+    return rows[_scored(rows)]
+
+
+def counted_weeks(outcomes: pd.DatetimeIndex, scored: pd.DatetimeIndex, at: pd.Timestamp,
+                  weeks: int = RIDGE_WINDOW // WEEK) -> int:
+    """Weeks (7 days counted back from ``at``, ``weeks`` of them) in which the ``scored`` outcomes are at least
+    ``WEEK_COVERAGE`` of the scheduled ``outcomes`` (bar opens closed by ``at``); a week without a scheduled outcome
+    does not count."""
+    def week_of(bars: pd.DatetimeIndex) -> np.ndarray:
+        k = np.asarray((at - bars) // WEEK, dtype=np.int64)
+        return k[(k >= 0) & (k < weeks)]
+
+    scheduled = np.bincount(week_of(outcomes), minlength=weeks)
+    got = np.bincount(week_of(scored[scored.isin(outcomes)]), minlength=weeks)
+    return int(((scheduled > 0) & (got >= WEEK_COVERAGE * scheduled)).sum())
+
+
+def week_coverage(start: pd.DatetimeIndex, end: pd.DatetimeIndex, kept: pd.DatetimeIndex,
+                  scheduled: pd.DatetimeIndex) -> np.ndarray:
+    """Per book week, bars in (start, end]: the share of its ``scheduled`` bars (opens) that are among the ``kept``
+    ones; 0 for a week without a scheduled bar."""
+    on = kept[kept.isin(scheduled)]
+    n = scheduled.searchsorted(end, side="right") - scheduled.searchsorted(start, side="right")
+    got = on.searchsorted(end, side="right") - on.searchsorted(start, side="right")
+    return np.where(n > 0, got / np.maximum(n, 1), 0.0)
 
 
 def book_q(weekly: pd.DataFrame) -> float:
     """The median weekly q over the last ``BOOK_WEEKS`` complete weeks; NaN with fewer."""
     q = weekly["q"].dropna()
     return float(q.iloc[-BOOK_WEEKS:].median()) if len(q) >= BOOK_WEEKS else float("nan")
-
-
-class ForecastLog:
-    """Every issued forecast and book decision, one parquet file a month per kind under ``directory``; a row issued
-    again for the same key replaces the earlier one. Writes go to a temporary file renamed into place."""
-
-    FORECAST_KEY = ("symbol", "bar", "horizon")
-    DECISION_KEY = ("symbol", "bar")
-
-    def __init__(self, directory: Path):
-        self.directory = Path(directory)
-
-    def _append(self, kind: str, frame: pd.DataFrame, key: tuple[str, ...]) -> None:
-        if frame.empty:
-            return
-        self.directory.mkdir(parents=True, exist_ok=True)
-        month = pd.DatetimeIndex(frame["bar"]).tz_convert("UTC").tz_localize(None).to_period("M")
-        for m, part in frame.groupby(month):
-            path = self.directory / f"{kind}_{m}.parquet"
-            old = pd.read_parquet(path) if path.exists() else None
-            out = part if old is None else pd.concat([old, part], ignore_index=True)
-            out = out.drop_duplicates(list(key), keep="last").sort_values(list(key[1:2]) + list(key[:1]), kind="stable")
-            fd, tmp = tempfile.mkstemp(prefix=".partial-", suffix=".parquet", dir=self.directory)
-            os.close(fd)
-            try:
-                out.reset_index(drop=True).to_parquet(tmp)
-                os.replace(tmp, path)
-            finally:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
-
-    def append_forecasts(self, frame: pd.DataFrame) -> None:
-        self._append("forecasts", frame, self.FORECAST_KEY)
-
-    def append_decisions(self, frame: pd.DataFrame) -> None:
-        self._append("decisions", frame, self.DECISION_KEY)
-
-    def _read(self, kind: str, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
-        months = pd.period_range(start.tz_convert("UTC").tz_localize(None).to_period("M"),
-                                 end.tz_convert("UTC").tz_localize(None).to_period("M"), freq="M")
-        parts = [pd.read_parquet(p) for m in months if (p := self.directory / f"{kind}_{m}.parquet").exists()]
-        if not parts:
-            return pd.DataFrame()
-        out = pd.concat(parts, ignore_index=True)
-        bars = pd.DatetimeIndex(out["bar"])
-        return out[(bars >= start) & (bars <= end)].reset_index(drop=True)
-
-    def forecasts(self, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
-        return self._read("forecasts", start, end)
-
-    def decisions(self, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
-        return self._read("decisions", start, end)

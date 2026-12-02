@@ -1,16 +1,14 @@
-"""F1 and the engine: parity with the study (gate 1, PANEL mode), causality (gate 2), state round trip (gate 4),
-config validation. Live = walk-forward (gate 3) and the time and state contracts are in ``test_engine_contracts``."""
+"""F1 and the engine: causality, the state round trip, config validation. Live = walk-forward and the time and
+state contracts are in ``test_engine_contracts``."""
 from __future__ import annotations
-
-import json
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from okmich_quant_ml.volatility import ForecasterKind, Horizon, NextBars, VolConfig, VolEngine, VolState
+from okmich_quant_ml.volatility import ForecasterKind, Horizon, VolConfig, VolEngine, VolState
 
-from .conftest import FIXTURES, NY, needs_fixtures
+from .conftest import NY
 
 START = pd.Timestamp("2025-03-03", tz=NY)
 COMPARED = ["variance", "expected", "rv_star", "surprise"]
@@ -19,24 +17,6 @@ COMPARED = ["variance", "expected", "rv_star", "surprise"]
 def _wf(panels: dict, end: pd.Timestamp | None = None) -> pd.DataFrame:
     engine = VolEngine(VolConfig(symbols=tuple(panels)))
     return engine.walk_forward(panels, START, end).forecasts.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
-
-
-@needs_fixtures("manifest.json")
-def test_f1_equals_the_study_on_all_25_symbols():
-    pool = json.loads((FIXTURES / "manifest.json").read_text())["pool"]
-    panels = {s: pd.read_parquet(FIXTURES / "panels" / f"{s}.parquet") for s in pool}
-    engine = VolEngine(VolConfig(symbols=tuple(pool)))
-    frame = engine.walk_forward(panels, START, next_bars=NextBars.PANEL).forecasts.frame
-    worst = 0.0
-    for s in pool:
-        for hz in ("h1", "h4", "day"):
-            ref = pd.read_parquet(FIXTURES / "forecasts" / f"{s}_{hz}.parquet")
-            ref = ref[np.isfinite(ref["v"])]
-            got = frame[(frame["symbol"] == s) & (frame["horizon"] == hz)].set_index("bar").reindex(ref.index)
-            assert got["variance"].notna().all(), (s, hz)
-            worst = max(worst, float(np.abs(got["variance"] / ref["f1"] - 1).max()))
-            np.testing.assert_allclose(got["realised"], ref["v"], rtol=1e-12)
-    assert worst <= 1e-10, worst
 
 
 def test_prefix_invariance(synthetic_panels):

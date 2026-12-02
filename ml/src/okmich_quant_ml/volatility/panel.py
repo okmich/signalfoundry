@@ -12,10 +12,19 @@ Two checks catch stamps whose timezone is wrong and raise ``ClockError``, naming
   read early. FX trades through the roll hour, so it is not checked there.
 
 Output, per kept hour (UTC): OHLC, median spread (NaN without spread), rv = Σr², the semivariances, bipower
-variation, realised quarticity, Parkinson, Garman-Klass, n_sub, and the clock fields ny_hour, dst, day, weekday,
-gap_hours, week_open and ret.
+variation, realised quarticity, Parkinson, Garman-Klass, n_sub, hole_var, and the clock fields ny_hour, dst, day,
+weekday, gap_hours, week_open, ret and gap.
+
+``ret`` is the log return from the previous kept close, and it splits into three parts that each count a move once:
+``gap``, the move from the previous kept close to where the hour's realised variance starts (the previous 5-minute
+close when that bar is contiguous, else the hour's open), 0 inside a continuous session and the close-to-reopen jump
+after a closure, a dropped hour or the weekend; the 5-minute returns that ``rv`` squares; and the moves across the
+5-minute bars missing inside the hour (a close to the next bar's open), whose squares sum to ``hole_var`` (0 in a
+complete hour). ``rv + gap² + hole_var`` counts every move once.
 """
 from __future__ import annotations
+
+from collections.abc import Mapping
 
 import numpy as np
 import pandas as pd
@@ -54,13 +63,26 @@ def apply_drops(five: pd.DataFrame, drops: pd.DataFrame | None) -> pd.DataFrame:
     return five[~out]
 
 
-def five_minute_bars(bars: pd.DataFrame, name: str) -> pd.DataFrame:
+def five_minute_bars(bars: pd.DataFrame, name: str, bar_size: pd.Timedelta | None = None) -> pd.DataFrame:
     """The bars on the 5-minute grid: 5-minute bars as they are, finer bars (a divisor of 5 minutes) aggregated
-    (open first, high max, low min, close last, spread median). Coarser bars raise ``PanelError``: an hour's realised
-    variance needs returns inside the hour."""
+    (open first, high max, low min, close last, spread median) into the buckets that hold at least 5/6 of their source
+    bars (all five of 1-minute bars, 9 of 10 30-second bars); a sparser bucket is a missing 5-minute bar. Coarser bars
+    raise ``PanelError``: an hour's realised variance needs returns inside the hour.
+
+    The bar size is the smallest spacing of the stamps, or ``bar_size`` when the caller knows the source's: a feed
+    that kept only every fifth 1-minute bar then fails the 5/6 rule instead of passing as 5-minute bars, and stamps
+    closer together than ``bar_size`` raise ``PanelError``."""
     if len(bars) < 2:
         return bars
     step = int(np.diff(bars.index.asi8).min())
+    if bar_size is not None:
+        declared = pd.Timedelta(bar_size).value
+        if declared <= 0:
+            raise PanelError(f"{name}: bar_size must be positive, not {pd.Timedelta(bar_size)}")
+        if step < declared:
+            raise PanelError(f"{name}: bars {pd.Timedelta(step)} apart, finer than the declared "
+                             f"{pd.Timedelta(declared)}")
+        step = declared
     if step == FIVE_MIN.value:
         if (bars.index.asi8 % FIVE_MIN.value).any():
             raise ClockError(f"{name}: 5-minute bars must open on the 5-minute grid")
@@ -73,7 +95,10 @@ def five_minute_bars(bars: pd.DataFrame, name: str) -> pd.DataFrame:
     agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
     if SPREAD in bars.columns:
         agg[SPREAD] = "median"
-    return bars.groupby(bars.index.floor("5min")).agg(agg)
+    groups = bars.groupby(bars.index.floor("5min"))
+    out = groups.agg(agg)
+    per_bucket = FIVE_MIN.value // step                     # a bucket counts with 5/6 of its source bars, as an hour
+    return out[groups.size().to_numpy() * 6 >= 5 * per_bucket]   # counts with 10 of its 12 five-minute bars
 
 
 def five_minute_returns(five: pd.DataFrame) -> np.ndarray:
@@ -92,17 +117,22 @@ def hourly_measures(five: pd.DataFrame) -> pd.DataFrame:
     contiguous = np.r_[False, np.diff(five.index.asi8) == FIVE_MIN.value]
     abs_r = np.abs(r)
     lag_prod = np.where(same_hour_prev & contiguous, abs_r * np.r_[np.nan, abs_r[:-1]], np.nan)
+    close = five["close"].to_numpy(dtype=np.float64)
+    opn = five["open"].to_numpy(dtype=np.float64)
+    prev_close = np.r_[np.nan, close[:-1]]
+    ref = np.where(contiguous, prev_close, opn)                                       # where r starts
+    hole = np.where(same_hour_prev & ~contiguous, np.log(opn / prev_close), 0.0)     # the move across a missing bar
     spread = five[SPREAD].to_numpy(dtype=np.float64) if SPREAD in five.columns else np.full(len(five), np.nan)
     frame = pd.DataFrame({"open": five["open"].to_numpy(), "high": five["high"].to_numpy(),
                           "low": five["low"].to_numpy(), "close": five["close"].to_numpy(),
                           "spread": spread, "sq": r ** 2,
                           "pos": np.where(r > 0, r ** 2, 0.0), "neg": np.where(r < 0, r ** 2, 0.0),
-                          "quart": r ** 4, "lag_prod": lag_prod}, index=hour)
+                          "quart": r ** 4, "lag_prod": lag_prod, "ref": ref, "hole": hole ** 2}, index=hour)
     g = frame.groupby(level=0)
     bars = g.agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"),
                  spread=("spread", "median"), rv=("sq", "sum"), rs_pos=("pos", "sum"), rs_neg=("neg", "sum"),
                  quart=("quart", "sum"), lag_sum=("lag_prod", "sum"), n_lag=("lag_prod", "count"),
-                 n_sub=("close", "count"))
+                 n_sub=("close", "count"), ref=("ref", "first"), hole_var=("hole", "sum"))
     n = bars["n_sub"].to_numpy(dtype=np.float64)
     # Bipower variation: (pi/2) * n * mean(|r_i||r_{i-1}|) over the within-hour contiguous pairs
     n_lag = bars["n_lag"].to_numpy(dtype=np.float64)
@@ -153,7 +183,7 @@ def kept_of(f: ClockFields, instrument: Instrument) -> np.ndarray:
 
 
 def with_clock(bars: pd.DataFrame, instrument: Instrument) -> pd.DataFrame:
-    """Drop the roll hour, masked slots, closed days and thin hours, then add the clock fields and ret."""
+    """Drop the roll hour, masked slots, closed days and thin hours, then add the clock fields, ret and gap."""
     keep = kept_mask(bars.index, instrument) & (bars["n_sub"].to_numpy() >= MIN_SUB)
     if not keep.any():
         raise PanelError(f"{instrument.name}: no hour has {MIN_SUB} valid 5-minute bars outside the dropped slots")
@@ -163,7 +193,9 @@ def with_clock(bars: pd.DataFrame, instrument: Instrument) -> pd.DataFrame:
         out[col] = clock[col].to_numpy()
     lc = np.log(out["close"].to_numpy(dtype=np.float64))
     out["ret"] = np.r_[np.nan, np.diff(lc)]
-    return out
+    close = out["close"].to_numpy(dtype=np.float64)
+    out["gap"] = np.r_[np.nan, np.log(out["ref"].to_numpy(dtype=np.float64)[1:] / close[:-1])]   # ret rv leaves out
+    return out.drop(columns=["ref"])
 
 
 DST_NOTE = "a server on New York time moves its UTC offset at each daylight-saving switch"
@@ -215,17 +247,18 @@ def _check_daily_break(five: pd.DataFrame, instrument: Instrument, aware: bool) 
                      f"of trading days: the stamps' timezone is wrong{fix} ({DST_NOTE})")
 
 
-def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame | None = None) -> pd.DataFrame:
+def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame | None = None,
+                 bar_size: pd.Timedelta | None = None) -> pd.DataFrame:
     """The kept hourly bars of one symbol with realised measures and clock fields.
 
     ``bars``: OHLC (``spread`` and ``volume`` optional) of 5 minutes or finer, indexed by the bar open and read by the
     index's timezone (naive: UTC). ``drops``: optional [start, end) windows (columns ``start``, ``end``, read the same
     way) of corrupt or spliced data, removed first (also stamps that a clock break left duplicated or out of order
     inside them) and before the hours are formed, so an hour left with fewer than 10 bars is dropped like a thin hour.
-    Bars with a non-finite or non-positive open, high, low or close, or a high below the low, are impossible values and
-    are removed before aggregation; prices are never edited. Raises
-    ``PanelError`` when no hour is kept and ``ClockError`` when the stamps are not sorted and unique or their timezone
-    is wrong (module docstring).
+    ``bar_size``: the source's bar size when the caller knows it (``five_minute_bars``); else the stamps' smallest
+    spacing. Bars with a non-finite or non-positive open, high, low or close, or a high below the low, are impossible
+    values and are removed before aggregation; prices are never edited. Raises ``PanelError`` when no hour is kept and
+    ``ClockError`` when the stamps are not sorted and unique or their timezone is wrong (module docstring).
     """
     missing = [c for c in PRICE_COLUMNS if c not in bars.columns]
     if missing:
@@ -239,16 +272,18 @@ def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame
         raise ClockError(f"{instrument.name}: the bar stamps must be sorted and unique outside drops")
     prices = frame.loc[:, list(PRICE_COLUMNS)].to_numpy(dtype=np.float64)
     valid = np.isfinite(prices).all(axis=1) & (prices > 0).all(axis=1) & (prices[:, 1] >= prices[:, 2])
-    five = five_minute_bars(frame[valid], instrument.name)              # impossible prices never reach an hour
+    five = five_minute_bars(frame[valid], instrument.name, bar_size)    # impossible prices never reach an hour
     if five.empty:
-        raise PanelError(f"{instrument.name}: no valid bars")
+        raise PanelError(f"{instrument.name}: no valid bars (no 5-minute bucket holds 5/6 of its source bars)")
     _check_weekend(five, instrument, aware)
     _check_daily_break(five, instrument, aware)
     return with_clock(hourly_measures(five), instrument)
 
 
 def hourly_panels(bars: dict[str, pd.DataFrame], instruments: dict[str, Instrument],
-                  drops: dict[str, pd.DataFrame] | None = None) -> dict[str, pd.DataFrame]:
-    """``hourly_panel`` for every symbol of ``bars``."""
+                  drops: dict[str, pd.DataFrame] | None = None,
+                  bar_size: pd.Timedelta | Mapping[str, pd.Timedelta] | None = None) -> dict[str, pd.DataFrame]:
+    """``hourly_panel`` for every symbol of ``bars``; ``bar_size`` is one size for every symbol or one per symbol."""
     drops = drops or {}
-    return {s: hourly_panel(f, instruments[s], drops.get(s)) for s, f in bars.items()}
+    sizes = bar_size if isinstance(bar_size, Mapping) else dict.fromkeys(bars, bar_size)
+    return {s: hourly_panel(f, instruments[s], drops.get(s), sizes.get(s)) for s, f in bars.items()}

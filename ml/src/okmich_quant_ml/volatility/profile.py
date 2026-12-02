@@ -20,6 +20,41 @@ MIN_WEEK_OPEN = 10
 PROFILE_COLUMNS = ("rv", "dst", "ny_hour", "weekday", "week_open")
 
 
+def _codes(values, n: int) -> tuple[np.ndarray, np.ndarray | None]:
+    """(codes, ok): ``values`` as integer codes in [0, n) and which rows hold one, None when all do (a missing,
+    fractional or out-of-range value does not; its code is 0, for indexing only). Integer arrays that are all valid
+    come back as they are, booleans as 0/1."""
+    x = np.asarray(values)
+    if x.dtype.kind == "b" and n >= 2:
+        return x.astype(np.intp), None
+    if x.dtype.kind in "iu":
+        if not x.size or (x.min() >= 0 and x.max() < n):
+            return x, None
+        ok = (x >= 0) & (x < n)
+    else:
+        if x.dtype.kind != "f":
+            x = pd.to_numeric(pd.Series(x), errors="coerce").to_numpy(dtype=np.float64)
+        ok = np.isfinite(x) & (x >= 0) & (x < n) & (x == np.floor(x))
+        if ok.all():
+            return x.astype(np.intp), None
+    return np.where(ok, x, 0).astype(np.intp), ok
+
+
+def clock_fields_read(clock) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """(dst, ny_hour, weekday, week_open, ok) of each row of ``clock`` (a frame or a mapping of arrays) as the profile
+    indexes them; ``ok`` marks the rows whose values are all present and in range, None when every row's are."""
+    week_open = np.asarray(clock["week_open"])
+    if week_open.dtype.kind == "b":
+        ok_week = None
+    else:
+        week_open, ok_week = _codes(week_open, 2)
+        week_open = week_open.astype(bool)
+    parts = [_codes(clock["dst"], 2), _codes(clock["ny_hour"], 24), _codes(clock["weekday"], 7)]
+    oks = [ok for _, ok in parts if ok is not None] + ([ok_week] if ok_week is not None else [])
+    ok = np.logical_and.reduce(oks) if oks else None
+    return parts[0][0], parts[1][0], parts[2][0], week_open, ok
+
+
 def frozen_array(values) -> np.ndarray:
     """A read-only float64 copy: a fitted value cannot change after the fit."""
     out = np.array(values, dtype=np.float64, copy=True)
@@ -51,12 +86,12 @@ class SeasonalProfile:
         missing = [c for c in PROFILE_COLUMNS if c not in train.columns]
         if missing or len(train) < min_count:
             raise PanelError(f"profile fit needs {PROFILE_COLUMNS} and at least {min_count} rows")
+        dst, hour, weekday, week_open, ok = clock_fields_read(train)
+        if ok is not None:
+            raise PanelError(f"the training rows hold {int((~ok).sum())} missing or out-of-range clock values (dst, "
+                             f"ny_hour, weekday, week_open), the first at {train.index[~ok][0]}")
         rv = train["rv"].to_numpy(dtype=np.float64)
         rv = np.minimum(rv, np.quantile(rv, clip_q))
-        dst = train["dst"].to_numpy().astype(int)
-        hour = train["ny_hour"].to_numpy()
-        weekday = train["weekday"].to_numpy()
-        week_open = train["week_open"].to_numpy(dtype=bool)
         base = ~week_open
         overall = float(rv[base].mean())
         pooled_total = np.bincount(hour[base], weights=rv[base], minlength=24)
@@ -81,10 +116,12 @@ class SeasonalProfile:
         return cls(slot, weekday_factor, week_open_factor)
 
     def expected(self, clock) -> np.ndarray:
-        """S_t for each row of ``clock``, a frame or a mapping of arrays with dst, ny_hour, weekday and week_open."""
-        dst = np.asarray(clock["dst"]).astype(int)
-        s = self.slot_mean[dst, np.asarray(clock["ny_hour"])] * self.weekday_factor[np.asarray(clock["weekday"])]
-        return np.where(np.asarray(clock["week_open"], dtype=bool), s * self.week_open_factor, s)
+        """S_t for each row of ``clock``, a frame or a mapping of arrays with dst, ny_hour, weekday and week_open; NaN
+        for a row whose clock values are missing or out of range, so a bad value fails only what reads that row."""
+        dst, hour, weekday, week_open, ok = clock_fields_read(clock)
+        s = self.slot_mean[dst, hour] * self.weekday_factor[weekday]
+        s = np.where(week_open, s * self.week_open_factor, s)
+        return s if ok is None else np.where(ok, s, np.nan)
 
     def to_arrays(self, prefix: str = "") -> dict[str, np.ndarray]:
         return {f"{prefix}slot_mean": self.slot_mean, f"{prefix}weekday_factor": self.weekday_factor,

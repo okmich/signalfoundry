@@ -440,8 +440,7 @@ Built: `types.py`, `clock.py`, `calendar.py`, `profile.py`, `registry.py`, `prof
   - DE30: traded through the CME outage; its Eurex-close stop moves inside 16:00-17:00 NY.
 - **Replay found by the lag-288 repeat scan:** raw 2026-09-08 16:20 -> 09-09 07:25. All 25 symbols replay bars from
   13.5 h earlier, 3,556 exact copies. The registry DROP covers 16:20 -> 10:00 and replaces the two shorter interleave
-  windows. The 2026-11-11 audit list (and `vol_forecast_horse_race/check_corrupt_windows.py`) masked only the two
-  edges.
+  windows. The 2026-11-11 audit list masked only the two edges.
 - **The repeat scan up to lag 576 finds only three events:** the replay, AUD on 09-29 (3 h) and the 10-29 splice (1 h).
 
 ### P2: detectors, findings, report (DONE 2026-11-11)
@@ -728,8 +727,6 @@ move the package once it was complete.
   - Deleted: the lab copy, the `validation/` scripts, the deprecated `ohlc_gap_audit.py` shim and the seed registry
     CSV. Lab commits `d1fca45` and `54c6ba7` keep the early versions.
   - The FXPIG registry is to be rebuilt with the tool (README "Building a registry").
-  - The vol horse race is unaffected: `vfhr/data.py` keeps its own frozen copy of the DROP rows (`AUDIT_DROPS`). Its
-    SPEC still cites the old CSV path as provenance.
   - The lab `market-data-integration.bat` keeps `raw-data-audit` sample lines.
 - **P5** (promotion into `raw/`, `refresh`) is built here in signalfoundry.
 

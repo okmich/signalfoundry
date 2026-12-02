@@ -1,8 +1,9 @@
 """``VolState``: everything one refit learned, saved as ``state.json`` + ``arrays.npz`` (no pickle), schema-versioned.
 
-A state holds, per configured symbol, the instrument, profile, floors and F1; the profile of every factor-basket
-symbol the cross-asset input reads; F3 per symbol and F2 (pooled) with their smears; the calendar coverage end it was
-fitted with; and for the books, each symbol's span model on the gap panel, the pooled span ridge per cadence, the
+A state holds, per configured symbol, the instrument, profile, floors and F1; for the ridge models, each symbol's
+fit-side preprocessing (profile and floor fitted on the bars before the ridge cutoff), the fit-side profile of every
+factor-basket symbol the cross-asset input reads, and F3 per symbol and F2 (pooled) with their smears; the calendar
+coverage end it was fitted with; and for the books, each symbol's span model on the gap panel, the pooled span ridge per cadence, the
 basket's gap profiles and the book targets σ*² (measured once, carried by later states). ``skipped`` names each
 configured symbol the refit could not fit and why (no panel, under 4 weeks of training bars, flat prices),
 ``ridge_skipped`` each ridge model it could not fit and ``book_skipped`` each book; the other fits are unaffected.
@@ -30,11 +31,11 @@ import pandas as pd
 
 from okmich_quant_ml.volatility.books import BookTargets, Cadence, SpanFit
 from okmich_quant_ml.volatility.errors import StateVersionError
-from okmich_quant_ml.volatility.forecasters import HarFit, Horizon, RidgeModel, SymbolFit
+from okmich_quant_ml.volatility.forecasters import HarFit, Horizon, RidgeModel, RidgePrep, SymbolFit
 from okmich_quant_ml.volatility.instruments import Instrument
 from okmich_quant_ml.volatility.profile import SeasonalProfile
 
-SCHEMA_VERSION = "1.3"
+SCHEMA_VERSION = "2.0"
 STATE_FILE, ARRAYS_FILE = "state.json", "arrays.npz"
 SNAPSHOT_FORMAT = "%Y%m%dT%H%MZ"
 RIDGE_ARRAYS = ("x_mean", "x_scale", "y_mean", "y_scale", "coef", "intercept", "alpha")
@@ -60,10 +61,11 @@ class VolState:
     span_basket: Mapping[str, SeasonalProfile] = field(default_factory=dict)  # basket gap profiles (V3's B3)
     targets: Mapping[str, BookTargets] = field(default_factory=dict)          # σ*² per symbol
     book_skipped: Mapping[str, str] = field(default_factory=dict)  # symbol -> why it has no span model
+    ridge_prep: Mapping[str, RidgePrep] = field(default_factory=dict)        # the ridge's preprocessing, per symbol
 
     def __post_init__(self) -> None:
         for name in ("fits", "skipped", "basket_profiles", "own", "ridge_skipped", "span", "span_ridge",
-                     "span_basket", "targets", "book_skipped"):
+                     "span_basket", "targets", "book_skipped", "ridge_prep"):
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
     def save(self, directory: Path) -> Path:
@@ -92,6 +94,8 @@ class VolState:
             span[s] = {"floor_star": f.floor_star, "har": {str(c): {"smear": h.smear} for c, h in f.har.items()}}
         for b, profile in self.span_basket.items():
             arrays.update(profile.to_arrays(prefix=f"span_basket/{b}/"))
+        for sym, prep in self.ridge_prep.items():
+            arrays.update(prep.profile.to_arrays(prefix=f"ridge_prep/{sym}/"))
         books = {"span": span, "span_ridge": {str(c): _ridge_to(m, f"span_ridge/{c}/", arrays)
                                               for c, m in self.span_ridge.items()},
                  "span_basket": list(self.span_basket),
@@ -105,7 +109,7 @@ class VolState:
                   "skipped": dict(self.skipped), "basket": list(self.basket_profiles), "ridge": ridge,
                   "ridge_skipped": dict(self.ridge_skipped),
                   "coverage_end": None if self.coverage_end is None else self.coverage_end.isoformat(),
-                  "books": books}
+                  "books": books, "ridge_prep": {sym: prep.floor_star for sym, prep in self.ridge_prep.items()}}
         existing = [p for p in root.iterdir() if p.is_dir() and _snapshot_key(p.name, name) is not None]
         version = 1 + max(_snapshot_key(p.name, name) for p in existing) if existing else 0
         tmp = root / f".{name}.{uuid.uuid4().hex}.tmp"
@@ -156,10 +160,12 @@ class VolState:
                        for b in books.get("span_basket", [])}
         targets = {s: BookTargets(t["variance"], None if t["measured_at"] is None else pd.Timestamp(t["measured_at"]))
                    for s, t in books.get("targets", {}).items()}
+        prep = {s: RidgePrep(SeasonalProfile.from_arrays(arrays, prefix=f"ridge_prep/{s}/"), float(floor))
+                for s, floor in header.get("ridge_prep", {}).items()}
         return cls(pd.Timestamp(header["anchor"]), pd.Timestamp(header["train_start"]), int(header["refit_index"]),
                    header["config_hash"], fits, header.get("code_version", ""), header.get("skipped", {}), basket, own,
                    pooled, header.get("ridge_skipped", {}), None if end is None else pd.Timestamp(end), span,
-                   span_ridge, span_basket, targets, books.get("skipped", {}))
+                   span_ridge, span_basket, targets, books.get("skipped", {}), prep)
 
 
 def _ridge_to(model: RidgeModel, prefix: str, arrays: dict[str, np.ndarray]) -> dict:

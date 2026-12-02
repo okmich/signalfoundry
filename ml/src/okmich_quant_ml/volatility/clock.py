@@ -88,6 +88,16 @@ class _HourClock:
         first, table = self._extend(int(hours.min()), int(hours.max()))
         return table.take(hours - first)
 
+    def hour_and_day(self, stamps: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(New York hour, trading day) of UTC-nanosecond instants: ``fields`` for the session keys alone."""
+        stamps = np.asarray(stamps, dtype=np.int64)
+        if not len(stamps) or (stamps % HOUR_NS != 0).any():
+            f = compute_fields(stamps)
+            return f.ny_hour, f.day
+        hours = stamps // HOUR_NS
+        first, table = self._extend(int(hours.min()), int(hours.max()))
+        return table.ny_hour[hours - first], table.day[hours - first]
+
 
 HOUR_CLOCK = _HourClock()
 

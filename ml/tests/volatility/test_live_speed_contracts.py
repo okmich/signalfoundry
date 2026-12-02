@@ -1,6 +1,7 @@
 """The pieces the live path was sped up with give the same numbers as the direct computation: the process-wide hour
-clock, the session-cell means, the holiday flags and the weekend gap; plus the causal span rule (a span counts only once
-it has closed by the anchor, never by knowing the market stays shut after it)."""
+clock, the session-cell means and the holiday flags; the book's variance (rv + gap², the panel untouched); plus the
+causal span rule (a span counts only once it has closed by the anchor, never by knowing the market stays shut after
+it)."""
 from __future__ import annotations
 
 import numpy as np
@@ -63,13 +64,14 @@ def test_holiday_flags():
         hol.flags(np.array(["2027-01-04"], dtype="datetime64[ns]"))
 
 
-def test_the_weekend_gap_leaves_the_panel_as_it_is(synthetic_panels):
+def test_the_books_variance_adds_each_gap_once_and_leaves_the_panel_as_it_is(synthetic_panels):
     panel = synthetic_panels["EURUSD"].copy()
-    panel.loc[panel["week_open"], "open"] *= 1.01                            # the synthetic market opens at the close
+    rng = np.random.default_rng(4)
+    gap = np.where(panel["week_open"], rng.normal(0, 0.01, len(panel)), 0.0)          # the synthetic market has none
+    panel["gap"] = np.r_[np.nan, gap[1:]]
     before = panel["rv"].to_numpy().copy()
     out = with_gap(panel)
-    gap = np.log(panel["open"] / panel["close"].shift(1)).where(panel["week_open"], 0.0).fillna(0.0)
-    np.testing.assert_array_equal(out["rv"], before + gap.to_numpy() ** 2)
+    np.testing.assert_array_equal(out["rv"], before + np.r_[0.0, gap[1:]] ** 2)
     np.testing.assert_array_equal(panel["rv"], before)
     assert (out["rv"] > panel["rv"]).sum() == panel["week_open"].iloc[1:].sum() > 50
 
