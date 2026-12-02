@@ -18,7 +18,8 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
 
 - **Bars:** OHLC of 5 minutes or finer, per symbol, from any source (MT5, Binance, IB, ...). `spread` and `volume` are
   used when present and are optional; finer bars are aggregated to 5 minutes; coarser bars are refused, because an
-  hour's realised variance needs returns inside the hour.
+  hour's realised variance needs returns inside the hour. A bar with an impossible price (non-finite or non-positive
+  OHLC, or a high below the low) is dropped before the hours are formed; prices are never edited.
 - **Time:** every stamp is read by its own timezone, so the offset comes from the data (any zone; naive stamps are
   taken as UTC). The stamps must carry their true timezone. MT5 bar times are the server's clock with no timezone, and
   a "New York close" server runs New York time plus a fixed number of hours (ICMarkets + 7: UTC+2 in winter, UTC+3 in
@@ -104,6 +105,10 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   `pd.merge_asof(..., by="symbol")`.
 - **Stale feed.** A symbol fails with `StaleDataError` when more than `max_missing_hours` (default 2) scheduled hours
   have closed since its latest bar: the feed has stopped. A weekend or a passed closure is not a missing hour.
+- **Unusable inputs fail the symbol.** A panel that is missing, empty or malformed (without the columns F1 or B3 read,
+  or an index that is not timezone-aware, sorted and unique) fails its symbol with `PanelError` in `fit`,
+  `forecast` and `walk_forward`; a forecast that comes out non-finite (under a week of bars before the bar) is a
+  failure too, not a NaN row. The schedule reaches past a long closure (up to 180 days) to the bars a forecast covers.
 - **One symbol never stops the others.** A refit fits every symbol it can and names each other one, with the reason, in
   `state.skipped` (no panel, under 4 weeks of training bars, flat prices), and each ridge model it cannot fit in
   `state.ridge_skipped`; `fit` raises `PanelError` only when no symbol can be fitted. `forecast` returns the symbols it could forecast and maps each other one to its error in
@@ -124,8 +129,9 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   its fit mean. Inputs about the next bars use the trading schedule (live) or, in training and under
   `NextBars.PANEL`, the next kept rows.
 - **Fallback.** With `Fallback.AUTO` (default) a ridge horizon falls back to F1 when the release calendar does not
-  reach past the next trading day or a month its inputs read was not fetched (`CalendarCoverageError`), when a basket
-  panel is missing (`PoolError`) or when the state holds no ridge model of that kind for the symbol (an F3 gap leaves
+  reach past the origin's next trading day or a month its inputs read was not fetched (`CalendarCoverageError`,
+  decided per origin, so a longer run never changes earlier forecasts and `emitted` feeds only the surprise), when a
+  basket panel is missing, empty or malformed (`PoolError`) or when the state holds no ridge model of that kind for the symbol (an F3 gap leaves
   the symbol's F2 horizons on F2); `model` then says `har_seasonal` and `reason` why. `Fallback.RAISE` fails the symbol
   instead. In `walk_forward` under `Fallback.AUTO` a ridge refit that fails on the calendar or the pool is recorded in
   the state and that window falls back to F1; `fit` always raises those errors. A release month counts as fetched when the
@@ -135,8 +141,8 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   alike. The engine holds the live state and the one before it: `fit` keeps the two latest anchors among those and the
   new fit (after the held state, the held state becomes the previous one; at a held anchor, the new fit replaces it;
   between the two, it replaces the previous one; before both, `ValueError`). A symbol whose bar no held state was live
-  for fails with `StateMismatchError`, and one whose state is older than 56 days at the decision time with
-  `StaleStateError`. Attaching a state fitted under another config or instrument definition raises
+  for fails with `StateMismatchError`, and one whose state is older than two refit periods (56 days on the default
+  grid) at the decision time with `StaleStateError`; walk-forward never uses a state older than one period. Attaching a state fitted under another config or instrument definition raises
   `StateMismatchError` (the config digest covers the instruments).
 - **Next bars.** Live and research use the instrument's trading schedule less the caller's closures
   (`NextBars.SCHEDULE`); an hour with under 50 open minutes leaves the schedule. `NextBars.PANEL` reproduces the
@@ -151,7 +157,11 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   a symbol missing from `emitted` recomputes it from the state live for that bar. `walk_forward` also fits the anchor
   before its first window, only to issue that forecast for its first bar.
 - **State files.** One folder per anchor, written to a hidden temporary folder and renamed into place, so a reader
-  sees a complete snapshot or none. Fitted arrays and mappings are read-only.
+  sees a complete snapshot or none; `load` lists again when a concurrent save removed the version it picked. Fitted
+  arrays and mappings are read-only.
+- **Cross-asset factor.** The mean ln RV* of the basket symbols that have a bar at that hour: a closed or stale basket
+  symbol simply drops out, identically in live and walk-forward. A refit reads the basket only up to the bars closed
+  by its `as_of`.
 
 ## Performance
 

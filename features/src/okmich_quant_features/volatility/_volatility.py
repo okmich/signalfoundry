@@ -438,28 +438,61 @@ def _bars_per_year(freq_minutes: float, trading_hours_per_day: float, trading_da
     return trading_days_per_year * trading_hours_per_day * 60.0 / freq_minutes
 
 
-def _window_rv(x: np.ndarray, bars_per_year: Optional[float]) -> float:
-    """sqrt(sum r**2) over the window's n returns, or annualised: sqrt(sum r**2 / n * bars_per_year)."""
-    total = np.sum(x ** 2)
-    if bars_per_year is None:
-        return np.sqrt(total)
-    return np.sqrt(total / len(x) * bars_per_year)
+def _window_first(index: pd.DatetimeIndex, window_str: str) -> np.ndarray:
+    """Position of the first row inside each row's trailing time window (t - window, t]."""
+    stamps = index.as_unit("ns").asi8
+    return np.searchsorted(stamps, stamps - pd.Timedelta(window_str).value, side="right")
+
+
+def _window_sum(values: np.ndarray, first: np.ndarray) -> np.ndarray:
+    """Sum of values[first[i] .. i] for each row i, each window summed on its own (no running total, so a large value
+    leaving a window cannot cost the small ones their precision); NaN when the window holds a NaN."""
+    n = len(values)
+    rows = np.arange(n)
+    count = rows - first + 1
+    total = np.zeros(n)
+    for k in range(int(count.max()) if n else 0):                  # windows are short: a few dozen rows at most
+        take = count > k
+        total[take] += values[rows[take] - k]
+    return total
+
+
+def _rolling_rv(r: pd.Series, window_str: str, bars_per_year: Optional[float]) -> pd.Series:
+    """RV over each trailing time window of the log returns ``r``: sqrt(sum r**2) over the window's n returns, or
+    annualised sqrt(sum r**2 / n * bars_per_year). A window holding a missing (NaN) return is NaN."""
+    values = r.to_numpy(dtype=np.float64)
+    first = _window_first(r.index, window_str)
+    total = _window_sum(values ** 2, first)
+    if bars_per_year is not None:
+        total = total / (np.arange(len(values)) - first + 1) * bars_per_year
+    return pd.Series(np.sqrt(total), index=r.index)
 
 
 def _rv_bpv_jv(r: pd.Series, window_str: str, bars_per_year: Optional[float]) -> Tuple[pd.Series, pd.Series, pd.Series]:
     """RV, BPV and JV of the NaN-free log returns ``r`` over a trailing time window.
 
-    Unannualised (``bars_per_year`` None) each is a window total: RV = sqrt(sum r_i**2), BPV = sqrt(mu1**-2 sum
-    |r_i||r_{i-1}|). Annualised, each total is divided by its own count in the window (returns for RV, products for
-    BPV) and multiplied by ``bars_per_year``. JV = sqrt(max(0, RV**2 - BPV**2)) on the returned RV and BPV.
+    BPV uses the products |r_i||r_{i-1}| whose two returns both lie inside the window: n returns give n - 1 products.
+    Unannualised each is a window total: RV = sqrt(sum r_i**2), BPV = sqrt(mu1**-2 * n / (n - 1) * sum of products)
+    (the usual small-sample factor, so BPV and RV estimate the same total). Annualised, each total is divided by its
+    own count (returns for RV, products for BPV) and multiplied by ``bars_per_year``. JV = sqrt(max(0, RV**2 -
+    BPV**2)) on the returned RV and BPV. A window with a single return has no BPV.
     """
-    rv = r.rolling(window=window_str).apply(_window_rv, raw=True, args=(bars_per_year,))
-    abs_r = np.abs(r)
-    products = (abs_r * abs_r.shift(1)).rolling(window=window_str)
-    bpv_var = products.sum() / (_MU1 ** 2)
-    if bars_per_year is not None:
-        bpv_var = bpv_var / products.count() * bars_per_year
-    bpv = np.sqrt(bpv_var)
+    rv = _rolling_rv(r, window_str, bars_per_year)
+    abs_r = np.abs(r.to_numpy(dtype=np.float64))
+    n = len(abs_r)
+    products = np.zeros(n)
+    products[1:] = abs_r[1:] * abs_r[:-1]                          # |r_t||r_{t-1}|, stamped at t
+    first = _window_first(r.index, window_str)
+    n_returns = np.arange(n) - first + 1
+    n_products = n_returns - 1                                     # the first row's product reaches outside
+    total = _window_sum(products, np.minimum(first + 1, np.arange(n)))
+    total = np.where(n_products > 0, total, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if bars_per_year is None:
+            bpv_var = total / (_MU1 ** 2) * n_returns / n_products
+        else:
+            bpv_var = total / (_MU1 ** 2) / n_products * bars_per_year
+    bpv = pd.Series(np.sqrt(bpv_var), index=r.index)
     jv = np.sqrt(np.maximum(0, rv ** 2 - bpv ** 2))
     return rv, bpv, jv
 
@@ -522,7 +555,7 @@ def realized_volatility(close: ArrayLike, window: int = 60, freq_minutes: int = 
 
     bars_per_year = _bars_per_year(freq_minutes, trading_hours_per_day, trading_days_per_year) if annualize else None
     window_str = f"{window}min"
-    rv_series_list = [group.rolling(window=window_str).apply(_window_rv, raw=True, args=(bars_per_year,))
+    rv_series_list = [_rolling_rv(group, window_str, bars_per_year)
                       for _, group in groups]
 
     rv_concat = pd.concat(rv_series_list)
@@ -582,7 +615,7 @@ def realized_volatility_for_windows(close: ArrayLike, windows: List[int] = None,
     result = pd.DataFrame(index=close.index)
     for window in windows:
         window_str = f"{window}min"
-        rv_series_list = [group.rolling(window=window_str).apply(_window_rv, raw=True, args=(bars_per_year,))
+        rv_series_list = [_rolling_rv(group, window_str, bars_per_year)
                           for _, group in grouped]
         result[f"rv_{window}"] = pd.concat(rv_series_list)
     return result
@@ -618,7 +651,9 @@ def realized_volatility_with_bipower_jump_variations(close: ArrayLike, window: i
 
     Units
     =====================================
-    - ``annualize=False``: window totals, RV = sqrt(sum r_i²) and BPV = sqrt(μ1⁻² sum |r_i||r_{i-1}|), μ1 = sqrt(2/π).
+    - BPV sums the products |r_i||r_{i-1}| whose two returns both lie inside the window: n returns, n - 1 products.
+    - ``annualize=False``: window totals, RV = sqrt(sum r_i²) and BPV = sqrt(μ1⁻² n / (n - 1) sum |r_i||r_{i-1}|),
+      μ1 = sqrt(2/π) (the small-sample factor n / (n - 1) puts BPV on RV's scale).
     - ``annualize=True``: each total is divided by its own count in the window (returns for RV, products for BPV) and
       scaled by bars_per_year = trading_days_per_year * trading_hours_per_day * 60 / freq_minutes, so levels from
       different window lengths are directly comparable.

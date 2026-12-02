@@ -136,3 +136,16 @@ def test_aware_stamps_off_their_label_are_named_as_such(five):
     late = five.set_axis(five.index + pd.Timedelta(hours=1))                 # labelled UTC, really an hour behind
     with pytest.raises(ClockError, match=r"run \+1 h off their timezone label"):
         hourly_panel(late, INST)
+
+
+def test_impossible_prices_never_reach_an_hour(five):
+    """A zero open, a negative low and a high below the low are impossible: those bars are dropped before the hours
+    are formed, so no hour carries an infinite or NaN measure."""
+    bad = five.copy()
+    hits = bad.index[[30, 31, 32]]
+    bad.loc[hits[0], "open"] = 0.0
+    bad.loc[hits[1], "low"] = -1.0
+    bad.loc[hits[2], ["high", "low"]] = [1.0, 2.0]
+    got = hourly_panel(bad, INST)
+    assert np.isfinite(got[["rv", "parkinson", "bpv", "rq"]].to_numpy()).all()
+    pd.testing.assert_frame_equal(got, hourly_panel(five.drop(hits), INST))

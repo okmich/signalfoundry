@@ -212,7 +212,8 @@ def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame
     index's timezone (naive: UTC). ``drops``: optional [start, end) windows (columns ``start``, ``end``, read the same
     way) of corrupt or spliced data, removed first (also stamps that a clock break left duplicated or out of order
     inside them) and before the hours are formed, so an hour left with fewer than 10 bars is dropped like a thin hour.
-    Bars with a non-finite or non-positive close are invalid values and are removed; prices are never edited. Raises
+    Bars with a non-finite or non-positive open, high, low or close, or a high below the low, are impossible values and
+    are removed before aggregation; prices are never edited. Raises
     ``PanelError`` when no hour is kept and ``ClockError`` when the stamps are not sorted and unique or their timezone
     is wrong (module docstring).
     """
@@ -226,9 +227,9 @@ def hourly_panel(bars: pd.DataFrame, instrument: Instrument, drops: pd.DataFrame
     frame = apply_drops(bars.loc[:, cols].set_axis(to_utc(bars.index)), drops)
     if not frame.index.is_monotonic_increasing or frame.index.has_duplicates:
         raise ClockError(f"{instrument.name}: the bar stamps must be sorted and unique outside drops")
-    five = five_minute_bars(frame, instrument.name)
-    close = five["close"].to_numpy(dtype=np.float64)
-    five = five[np.isfinite(close) & (close > 0)]
+    prices = frame.loc[:, list(PRICE_COLUMNS)].to_numpy(dtype=np.float64)
+    valid = np.isfinite(prices).all(axis=1) & (prices > 0).all(axis=1) & (prices[:, 1] >= prices[:, 2])
+    five = five_minute_bars(frame[valid], instrument.name)              # impossible prices never reach an hour
     if five.empty:
         raise PanelError(f"{instrument.name}: no valid bars")
     _check_weekend(five, instrument, aware)

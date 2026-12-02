@@ -332,3 +332,63 @@ def test_alpha_tuning_needs_finite_calibration_targets():
     y[cal_rows, 2] = np.nan
     with pytest.raises(PanelError, match="no finite calibration row"):
         fit_ridge(x, y, fit_rows, cal_rows, ("a", "b", "c", "d"))
+
+
+# -- the user's review of step 3 --------------------------------------------------------------------------------------
+def test_coverage_is_decided_per_origin_so_a_longer_run_changes_nothing_earlier(synthetic_panels, synthetic_calendar):
+    """The release calendar ends 2025-05-01: origins whose next trading day it covers stay on ridge, later ones fall
+    back one by one, and a run ending earlier gives the same earlier rows."""
+    events = synthetic_releases("2023-01", "2025-04")
+    fetched = frozenset(pd.period_range("2023-01", "2025-04", freq="M"))
+    short_cal = MarketCalendar(holidays=synthetic_calendar.holidays, releases=ReleaseCalendar(events, fetched))
+    engine = VolEngine(ridge_config())
+    long = engine.walk_forward(synthetic_panels, START, pd.Timestamp("2025-05-20", tz="UTC"), calendar=short_cal)
+    short = engine.walk_forward(synthetic_panels, START, pd.Timestamp("2025-04-25", tz="UTC"), calendar=short_cal)
+    a = long.forecasts.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+    b = short.forecasts.frame.set_index(["symbol", "bar", "horizon"]).sort_index()
+    pd.testing.assert_frame_equal(a.loc[b.index, COMPARED + ["reason"]], b[COMPARED + ["reason"]], rtol=1e-12, atol=0)
+    h1 = a.xs("h1", level="horizon").loc["EURUSD"]
+    end = short_cal.releases.coverage_end
+    assert (h1.loc[h1.index < end - pd.Timedelta(days=2), "model"] == "ridge_pooled").all()
+    late = h1[h1.index >= end]
+    assert len(late) and (late["model"] == "har_seasonal").all() and late["reason"].str.contains("covers until").all()
+
+
+def test_emitted_never_changes_the_model_of_the_current_forecast(synthetic_panels, synthetic_calendar, fitted):
+    """April 2025 was not fetched: the last April bar falls back, the first May bar does not, with or without the
+    previous result as ``emitted``."""
+    months = frozenset(m for m in pd.period_range("2023-01", "2026-12", freq="M") if str(m) != "2025-04")
+    hole = MarketCalendar(holidays=synthetic_calendar.holidays,
+                          releases=ReleaseCalendar(synthetic_calendar.releases.events, months))
+    first_may = pd.Timestamp("2025-05-01", tz=NY).tz_convert("UTC")              # 04:00 UTC
+    issued = fitted.forecast(synthetic_panels, at=first_may, calendar=hole)       # the last April bar
+    plain = fitted.forecast(synthetic_panels, at=first_may + H, calendar=hole).frame
+    logged = fitted.forecast(synthetic_panels, at=first_may + H, calendar=hole, emitted=issued).frame
+    for frame in (plain, logged):
+        rows = frame[(frame["symbol"] == "EURUSD") & (frame["horizon"] == "h1")]
+        assert rows["bar"].iloc[0] == first_may and rows["model"].iloc[0] == "ridge_pooled"
+    assert issued.frame.query("symbol == 'EURUSD' and horizon == 'h1'")["model"].iloc[0] == "har_seasonal"
+    np.testing.assert_allclose(plain.query("horizon == 'h1'")["variance"].to_numpy(),
+                               logged.query("horizon == 'h1'")["variance"].to_numpy(), rtol=1e-12)
+
+
+def test_a_forming_basket_bar_never_reaches_a_refit(trio, synthetic_calendar):
+    """GBPUSD is in the basket but not configured, so its profile is fitted for the cross-asset input alone: a bar
+    still forming at ``as_of`` must not enter it."""
+    as_of = pd.Timestamp("2025-04-28 14:30", tz="UTC")
+    forming = as_of.floor("h")                                                     # closes at 15:00
+    gbp = trio["GBPUSD"].copy()
+    gbp.loc[forming, "rv"] *= 50.0
+    a = VolEngine(trio_config()).fit(trio, as_of=as_of, calendar=synthetic_calendar).state
+    b = VolEngine(trio_config()).fit({**trio, "GBPUSD": gbp}, as_of=as_of, calendar=synthetic_calendar).state
+    np.testing.assert_array_equal(a.basket_profiles["GBPUSD"].slot_mean, b.basket_profiles["GBPUSD"].slot_mean)
+    np.testing.assert_array_equal(a.pooled.coef, b.pooled.coef)
+    np.testing.assert_array_equal(a.own["BTCUSDT"].coef, b.own["BTCUSDT"].coef)
+
+
+def test_an_empty_basket_panel_is_a_missing_one(synthetic_panels, synthetic_calendar, fitted):
+    panels = {"EURUSD": synthetic_panels["EURUSD"], "BTCUSDT": synthetic_panels["BTCUSDT"].iloc[:0]}
+    result = fitted.forecast(panels, at=pd.Timestamp("2025-04-15 08:30", tz="UTC"), calendar=synthetic_calendar)
+    rows = _ridge_rows(result.frame)
+    assert "empty" in str(result.failed["BTCUSDT"])
+    assert (rows["model"] == "har_seasonal").all() and rows["reason"].str.contains("basket panels").all()

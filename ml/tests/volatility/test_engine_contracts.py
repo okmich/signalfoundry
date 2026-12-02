@@ -438,3 +438,60 @@ def test_an_anchor_survives_an_interruption_at_every_step_of_a_re_save(synthetic
             except RuntimeError:
                 pass
         assert [VolState.load(p).anchor for p in saved_states(tmp_path)] == [ANCHOR], k
+
+
+# -- the user's review of step 3 --------------------------------------------------------------------------------------
+def test_a_malformed_panel_fails_only_its_symbol(synthetic_panels):
+    config = VolConfig(symbols=tuple(synthetic_panels))
+    broken = {**synthetic_panels, "EURUSD": synthetic_panels["EURUSD"].drop(columns=["rv"])}
+    engine = VolEngine(config).fit(broken, as_of=ANCHOR)
+    assert "lacks" in engine.state.skipped["EURUSD"] and "BTCUSDT" in engine.state.fits
+    engine = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR)
+    result = engine.forecast(broken, at=pd.Timestamp("2025-04-15 08:30", tz="UTC"))
+    assert set(result.frame["symbol"]) == {"BTCUSDT"} and "lacks" in str(result.failed["EURUSD"])
+
+
+def test_a_forecast_without_enough_history_is_a_failure_not_a_nan_row(synthetic_panels):
+    engine = VolEngine(VolConfig(symbols=tuple(synthetic_panels))).fit(synthetic_panels, as_of=ANCHOR)
+    at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    fx = synthetic_panels["EURUSD"]
+    thin = {**synthetic_panels, "EURUSD": fx[(fx.index >= at - 3 * H) & (fx.index < at)]}
+    result = engine.forecast(thin, at=at)
+    assert set(result.frame["symbol"]) == {"BTCUSDT"} and "not finite" in str(result.failed["EURUSD"])
+    assert np.isfinite(result.frame["variance"]).all()
+
+
+def test_a_long_closure_moves_the_bars_a_forecast_covers(synthetic_panels):
+    """A 20-day closure starts after the bar: the schedule reaches past it, so the forecast covers the bars after the
+    reopening instead of running out."""
+    engine = VolEngine(VolConfig(symbols=("EURUSD",))).fit(synthetic_panels, as_of=ANCHOR)
+    at = pd.Timestamp("2025-04-15 08:30", tz="UTC")
+    closed = pd.DataFrame({"start": [at], "end": [at + pd.Timedelta(days=20)]})
+    frame = engine.forecast(synthetic_panels, at=at, calendar=MarketCalendar({"EURUSD": closed})).frame
+    assert np.isfinite(frame["variance"]).all()
+    assert (frame["next_bar"] >= at + pd.Timedelta(days=20)).all()
+
+
+def test_the_state_age_limit_is_two_refit_periods(synthetic_panels):
+    config = VolConfig(symbols=("EURUSD",), refit_days=84)
+    assert config.max_state_age == pd.Timedelta(days=168) and VolConfig(symbols=("EURUSD",)).max_state_age.days == 56
+    engine = VolEngine(config).fit(synthetic_panels, as_of=START.tz_convert("UTC"))
+    engine.forecast(synthetic_panels, at=START.tz_convert("UTC") + pd.Timedelta(days=60))   # walk-forward would use it
+    with pytest.raises(StaleStateError):
+        engine.forecast(synthetic_panels, at=START.tz_convert("UTC") + pd.Timedelta(days=169))
+
+
+def test_load_lists_again_when_a_concurrent_save_removed_the_version_it_picked(synthetic_panels, tmp_path,
+                                                                               monkeypatch):
+    config = VolConfig(symbols=("EURUSD",))
+    VolEngine(config).fit(synthetic_panels, as_of=ANCHOR).save(tmp_path)
+    real, calls = state_module.VolState.load.__func__, {"n": 0}
+
+    def flaky(cls, path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise FileNotFoundError(path)
+        return real(cls, path)
+
+    monkeypatch.setattr(state_module.VolState, "load", classmethod(flaky))
+    assert VolEngine.load(config, tmp_path).state.anchor == ANCHOR and calls["n"] == 2

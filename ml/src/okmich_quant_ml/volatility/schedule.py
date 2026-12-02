@@ -32,6 +32,7 @@ TRAIN_MONTHS = 12
 HOUR = pd.Timedelta(hours=1)
 MIN_OPEN = MIN_SUB * FIVE_MIN                      # an hour needs 50 open minutes to be scheduled
 LOOKAHEAD = pd.Timedelta(days=14)                 # scheduled bars kept past the last origin (horizons + closures)
+MAX_LOOKAHEAD = pd.Timedelta(days=180)            # how far a long closure may push the bars a forecast covers
 LOOKBACK = pd.Timedelta(days=7)                   # and before the first, so each summed bar's gap to the last is known
 
 
@@ -133,15 +134,20 @@ def schedule_grid(instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp
 
 
 class ScheduleGrid:
-    """The scheduled bars from a week before ``start`` to two weeks past ``end``, with their clock fields.
+    """The scheduled bars from a week before ``start`` to two weeks past ``end`` (further, up to 180 days, until
+    ``ahead`` bars lie past ``end``: a long closure moves the bars a forecast covers), with their clock fields.
 
     Sums over "the next h scheduled bars" add the h values directly, so a sum does not depend on how long the grid is:
     a live call over a few days and a walk-forward over months give the same numbers.
     """
 
     def __init__(self, instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp,
-                 closures: pd.DataFrame | None = None):
-        self.grid = schedule_grid(instrument, start - LOOKBACK, end + LOOKAHEAD, closures)
+                 closures: pd.DataFrame | None = None, ahead: int = 0):
+        lookahead = LOOKAHEAD
+        self.grid = schedule_grid(instrument, start - LOOKBACK, end + lookahead, closures)
+        while len(self.grid) - self.grid.searchsorted(end, side="right") < ahead and lookahead < MAX_LOOKAHEAD:
+            lookahead = min(2 * lookahead, MAX_LOOKAHEAD)
+            self.grid = schedule_grid(instrument, start - LOOKBACK, end + lookahead, closures)
         self.clock = clock_arrays(self.grid)
 
     def _next(self, origins: pd.DatetimeIndex) -> np.ndarray:

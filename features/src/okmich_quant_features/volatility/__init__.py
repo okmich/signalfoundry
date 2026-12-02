@@ -3,7 +3,8 @@ from typing import List, Optional
 import pandas as pd
 
 from ._atr import atr, ttr_ema_ratio, atr_ratio, atr_sma_ratio
-from ._volatility import volatility_ratio, parkinson_volatility, volatility_signature, garman_klass_volatility, \
+from ._volatility import volatility_ratio, parkinson_volatility, volatility_signature as volatility_signature, \
+    garman_klass_volatility, \
     rolling_volatility, realized_volatility, realized_volatility_for_windows, \
     realized_volatility_with_bipower_jump_variations, rogers_satchell_volatility, yang_zhang_volatility, \
     volume_weighted_volatility, realized_volatility_window_with_bipower_jump_variations, volatility_of_volatility, \

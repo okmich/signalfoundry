@@ -302,12 +302,78 @@ def test_hdf5_incremental_run_keeps_server_clock(make_fetcher):
     assert str(out.index.tz) == str(stored.index.tz) and (out.index.tz_localize(None) == srv.index).all()
 
 
+def test_a_deterministic_post_process_passes_the_next_seam_check(make_fetcher):
+    """The stored bars went through post_process; the refetched seam is compared after the same step."""
+    srv = server_bars()
+
+    def rounded(df: pd.DataFrame) -> pd.DataFrame:
+        return df.assign(**{c: df[c].round(4) for c in ("open", "high", "low", "close")})
+
+    fetcher = make_fetcher(FakeMT5({"EURUSD": srv.iloc[:-100]}))
+    assert fetcher.fetch_and_save_data(post_process=rounded) == {"EURUSD": True}
+    fetcher = make_fetcher(FakeMT5({"EURUSD": srv}))
+    assert fetcher.fetch_and_save_data(post_process=rounded) == {"EURUSD": True}
+    assert len(written(fetcher, "EURUSD")) == len(srv)
+    assert (written(fetcher, "EURUSD")["close"] == srv["close"].round(4).to_numpy()).all()
+
+
+def test_parquet_files_are_replaced_atomically(make_fetcher, monkeypatch):
+    replaced = []
+    real = os.replace
+
+    def spy(src, dst):
+        replaced.append((os.path.basename(src), os.path.basename(dst)))
+        return real(src, dst)
+
+    monkeypatch.setattr(fetcher_mod.os, "replace", spy)
+    monkeypatch.setattr(fetcher_mod.shutil, "move", lambda *a, **k: pytest.fail("shutil.move can copy over the file"))
+    fetcher = make_fetcher(FakeMT5({"EURUSD": server_bars()}))
+    assert fetcher.fetch_and_save_data() == {"EURUSD": True}
+    assert replaced and replaced[0][0].startswith(fetcher_mod._TEMP_PREFIX) and replaced[0][1] == "EURUSD.parquet"
+
+
+def test_hdf5_symbols_go_into_one_copy_published_at_the_end(make_fetcher, monkeypatch):
+    """The live store keeps its old contents until the run's copy replaces it; a failed publish leaves it untouched,
+    reports the symbols as failed, writes no metadata and leaves no temporary file."""
+    a, b = server_bars(seed=1), server_bars(seed=2)
+    fetcher = make_fetcher(FakeMT5({"AAA": a, "BBB": b}), symbols=("AAA", "BBB"), write_mode="hdf5")
+    path = f"{fetcher.config.destination_path}/price_data.h5"
+    old = a.iloc[:-100].copy()
+    old.index = old.index.tz_localize("+02:00")
+    old.to_hdf(path, key="AAA", mode="w", format="table", data_columns=True)
+    seen_before_publish = {}
+    real_publish = fetcher._publish_hdf5
+
+    def publish():
+        with pd.HDFStore(path, mode="r") as live:
+            seen_before_publish.update(keys=sorted(live.keys()), rows=len(live.select("/AAA")))
+        return real_publish()
+
+    monkeypatch.setattr(fetcher, "_publish_hdf5", publish)
+    assert fetcher.fetch_and_save_data() == {"AAA": True, "BBB": True}
+    assert seen_before_publish == {"keys": ["/AAA"], "rows": len(old)}            # the live store, mid-run
+    with pd.HDFStore(path, mode="r") as live:
+        assert sorted(live.keys()) == ["/AAA", "/BBB"] and len(live.select("/AAA")) == len(a)
+    dest = fetcher.config.destination_path
+    assert not [n for n in os.listdir(dest) if n.startswith(fetcher_mod._TEMP_PREFIX)]
+
+    fetcher = make_fetcher(FakeMT5({"AAA": a, "BBB": b, "CCC": server_bars(seed=3)}), symbols=("CCC",),
+                           write_mode="hdf5")
+    monkeypatch.setattr(fetcher_mod.os, "replace", lambda *args: (_ for _ in ()).throw(OSError("disk full")))
+    assert fetcher.fetch_and_save_data() == {"CCC": False}
+    with pd.HDFStore(path, mode="r") as live:
+        assert sorted(live.keys()) == ["/AAA", "/BBB"]
+    assert "CCC" not in metadata(fetcher)
+    assert not [n for n in os.listdir(dest) if n.startswith(fetcher_mod._TEMP_PREFIX)]
+
+
 @pytest.mark.parametrize("n", [20, 200, 2000, 20000])
 def test_merge_keeps_the_fetched_version_of_every_overlapping_bar(n):
     """The stored last bar may have been saved while forming; the refetch overlaps it and must win, at any file size."""
     index = pd.date_range("2025-01-06", periods=n, freq="5min")
     stored = pd.DataFrame({"close": 1.0}, index=index)
-    fetched = pd.DataFrame({"close": 1.2}, index=index[-13:].append(pd.DatetimeIndex([index[-1] + pd.Timedelta("5min")])))
+    newest = pd.DatetimeIndex([index[-1] + pd.Timedelta("5min")])
+    fetched = pd.DataFrame({"close": 1.2}, index=index[-13:].append(newest))
     merged = _merge_dataframes(stored, fetched)
     assert merged.index.is_monotonic_increasing and not merged.index.has_duplicates and len(merged) == n + 1
     assert (merged["close"].iloc[-14:] == 1.2).all() and (merged["close"].iloc[:-14] == 1.0).all()

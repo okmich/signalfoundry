@@ -129,7 +129,8 @@ class TestWindowArithmetic:
         bpy = _bars_per_year(5)
         assert out.loc[at, "rv_60"] == pytest.approx(np.sqrt((in_window ** 2).sum() / 10 * bpy), rel=1e-12)
         abs_r = r.abs()
-        products = (abs_r * abs_r.shift(1))[in_window.index]
+        products = (abs_r * abs_r.shift(1))[in_window.index[1:]]          # both returns of a product in the window
+        assert len(products) == 9
         expected_bpv = np.sqrt(products.sum() / MU1_SQ / len(products) * bpy)
         assert out.loc[at, "bpv_60"] == pytest.approx(expected_bpv, rel=1e-12)
 

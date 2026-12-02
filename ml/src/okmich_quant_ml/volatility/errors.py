@@ -32,7 +32,7 @@ class StaleDataError(VolError):
 
 
 class StaleStateError(VolError):
-    """The state a forecast would use is older than the hard limit (56 days)."""
+    """The state a forecast would use is older than two refit periods (56 days on the default grid)."""
 
 
 class StateMismatchError(VolError):

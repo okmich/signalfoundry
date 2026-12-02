@@ -137,6 +137,23 @@ class ReleaseCalendar:
     def coverage_end(self) -> pd.Timestamp:
         return self._end
 
+    def covers(self, starts: np.ndarray, until: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Per pair of UTC-nanosecond instants: whether ``check(start, until)`` passes, and why where it does not."""
+        ok = until < self._end.value
+        why = np.full(len(starts), "", dtype=object)
+        why[~ok] = [f"the calendar covers until {self._end}, the inputs need {pd.Timestamp(int(u), tz='UTC')}"
+                    for u in until[~ok]]
+        if len(starts):
+            m0, m1 = _ny_months(starts).asi8, _ny_months(until).asi8
+            fetched = np.array(sorted(m.ordinal for m in self.fetched_months), dtype=np.int64)
+            for d in range(int((m1 - m0).max()) + 1):
+                month = m0 + d
+                gap = (month <= m1) & ~np.isin(month, fetched)
+                why[gap & ok] = [f"the release calendar was not fetched for {pd.Period(ordinal=int(m), freq='M')}"
+                                 for m in month[gap & ok]]
+                ok &= ~gap
+        return ok, why
+
     def check(self, start: pd.Timestamp, until: pd.Timestamp) -> None:
         """``CalendarCoverageError`` unless the calendar reaches past ``until`` and every New York month in
         [start, until] was fetched."""
