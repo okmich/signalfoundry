@@ -3,20 +3,22 @@
 - **Ridge still earning:** the 13-week QLIKE of the configured ridge (F2, or F3) over F1's at 1h, scored on the
   scheduled 1h outcomes closed by the monitor's time. A week (7 days counted back from that time) counts when at least
   80% of its scheduled outcomes have a paired score: both forecasts and the realised RV. With 12 of the 13 weeks
-  counted, a ratio above the class's test-window 95th percentile (fx 1.07, index 1.01, metal 0.98, crypto 0.99) flags,
-  and with ``Fallback.AUTO`` the symbol switches to F1 (forecasts and the V3 span). The pause clears when the 13-week
-  ratio is back at or under the threshold and the forecasts of states newer than the pause count in at least 4 weeks
-  with a QLIKE no worse than F1's over them: evidence from the new model, on the window the threshold was calibrated
-  for. Short of that history the monitor waits.
+  counted, a ratio above the class's test-window 95th percentile (fx 1.085, index 1.018, metal 1.064, crypto 0.991)
+  flags, and with ``Fallback.AUTO`` the symbol switches to F1 (forecasts and the V3 span). The pause clears when the
+  13-week ratio is back at or under the threshold and the forecasts of states newer than the pause count in at least
+  4 weeks with a QLIKE no worse than F1's over them: evidence from the new model, on the window the threshold was
+  calibrated for. Short of that history the monitor waits.
 - **Book on target:** the rolling 4-week median of the weekly risk ratio q, over the weeks the book held a position
-  from their start. Outside the class band (fx 0.83-1.06, index 0.79-1.10, metal 0.86-1.12, crypto 0.86-1.05) it
-  flags: check the feed and the clock before the model. With fewer than 4 such weeks it waits.
+  from their start. Outside the class band (fx 0.831-1.059, index 0.794-1.095, metal 0.857-1.115, crypto
+  0.859-1.045) it flags: check the feed and the clock before the model. With fewer than 4 such weeks it waits.
 - **State freshness:** the last refit older than 35 days flags; older than two refit periods raises
   ``StaleStateError``.
 
 The thresholds and bands are measured on the 17 symbols that informed no verdict and, for crypto, on BTC and ETH over
 the test window: the ridge's as the 95th percentile of every 13-week window's ratio pooled per class, the book's as
-the 5th-95th percentiles of the 4-week median q of the daily book (V1).
+the 5th-95th percentiles of the 4-week median q of the daily book (V1). They are the study's method applied to this
+toolkit's own forecasts and books (the one ridge cutoff, the book's variance with every gap); the metal values rest on
+silver alone.
 
 The monitors read the forecast and decision rows the live system kept and passes in; where it keeps them is its own
 business.
@@ -34,10 +36,10 @@ import pandas as pd
 from okmich_quant_ml.volatility.instruments import AssetClass
 
 RIDGE_QLIKE_RATIO: Mapping[AssetClass, float] = MappingProxyType({
-    AssetClass.FX: 1.07, AssetClass.INDEX: 1.01, AssetClass.METAL: 0.98, AssetClass.CRYPTO: 0.99})
+    AssetClass.FX: 1.085, AssetClass.INDEX: 1.018, AssetClass.METAL: 1.064, AssetClass.CRYPTO: 0.991})
 BOOK_Q_BAND: Mapping[AssetClass, tuple[float, float]] = MappingProxyType({
-    AssetClass.FX: (0.83, 1.06), AssetClass.INDEX: (0.79, 1.10), AssetClass.METAL: (0.86, 1.12),
-    AssetClass.CRYPTO: (0.86, 1.05)})
+    AssetClass.FX: (0.831, 1.059), AssetClass.INDEX: (0.794, 1.095), AssetClass.METAL: (0.857, 1.115),
+    AssetClass.CRYPTO: (0.859, 1.045)})
 RIDGE_WINDOW = pd.Timedelta(weeks=13)
 WEEK = pd.Timedelta(days=7)
 WEEK_COVERAGE = 0.80          # a week counts when this share of its scheduled 1h outcomes has a paired score

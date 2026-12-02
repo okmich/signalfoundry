@@ -265,12 +265,13 @@ refits of those weeks, the book sized with the held states' σ*²). Only outcome
 
 | monitor | value | flags when |
 |---|---|---|
-| `ridge_still_earning` | 13-week QLIKE of `variance_ridge` over `variance_f1` at 1h | above fx 1.07, index 1.01, metal 0.98, crypto 0.99 |
-| `book_on_target` | median weekly q over the last 4 weeks the book held a position | outside fx 0.83-1.06, index 0.79-1.10, metal 0.86-1.12, crypto 0.86-1.05 |
+| `ridge_still_earning` | 13-week QLIKE of `variance_ridge` over `variance_f1` at 1h | above fx 1.085, index 1.018, metal 1.064, crypto 0.991 |
+| `book_on_target` | median weekly q over the last 4 weeks the book held a position | outside fx 0.831-1.059, index 0.794-1.095, metal 0.857-1.115, crypto 0.859-1.045 |
 | `state_freshness` | days since the last refit | over 35 (over two refit periods raises `StaleStateError`) |
 
 The thresholds are the class's test-window 95th percentile of every 13-week ratio and the 5th-95th percentiles of the
-daily book's 4-week median q, measured on the 17 symbols that informed no verdict (and BTC and ETH for crypto).
+daily book's 4-week median q, measured on the 17 symbols that informed no verdict (and BTC and ETH for crypto) with the
+study's method on this toolkit's own forecasts and books; the metal values rest on silver alone.
 
 - **Enough history.** A week (7 days counted back from `at`) counts when at least 80% of its scheduled 1h outcomes
   have closed with both forecasts and a realised value (a paired score). The ridge monitor acts only with 12 of the 13
