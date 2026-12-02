@@ -3,13 +3,18 @@
 a ridge pause and its clear, and the forecast log."""
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from okmich_quant_ml.volatility import (Action, BookConfig, BookKind, Cadence, ForecastLog, Monitor, SpanForecaster,
-                                        TargetMode, VolConfig, VolEngine, VolState)
+from okmich_quant_ml.volatility import (Action, BookConfig, BookKind, Cadence, ForecastLog, Monitor, MonitorReport,
+                                        PanelError, SpanForecaster, StaleStateError, TargetMode, VolConfig, VolEngine,
+                                        VolError, VolState)
 from okmich_quant_ml.volatility import engine as engine_module
+from okmich_quant_ml.volatility.books import BookTargets, calibration_split
+from okmich_quant_ml.volatility.monitors import FLAG_COLUMNS
 
 from .conftest import NY
 from .test_ridge import ridge_config
@@ -238,3 +243,161 @@ def test_the_forecast_log_and_the_monitors_reading_it(synthetic_panels, syntheti
     report = engine.monitor(synthetic_panels, at=times[-1] + pd.Timedelta(hours=2), calendar=synthetic_calendar,
                             log=log)
     assert np.isfinite(report.flags.query("monitor == 'ridge_still_earning'")["value"]).all()
+
+
+# -- review fixes: each test fails with its fix reverted ---------------------------------------------------------------
+A1, A2, A3 = (pd.Timestamp(d, tz=NY).tz_convert("UTC") for d in ("2025-03-31", "2025-04-28", "2025-05-26"))
+
+
+def test_weeks_before_the_first_position_are_not_scored(synthetic_panels):
+    """A run that starts before the first refit able to book: the weekly yardstick starts at the first decision (no
+    week scored q = 0 with an infinite tracking loss)."""
+    wf = VolEngine(books_config()).walk_forward(synthetic_panels, pd.Timestamp("2024-01-29", tz=NY),
+                                                pd.Timestamp("2024-03-31", tz=NY))
+    first = wf.decisions.groupby("symbol")["bar"].min()
+    assert set(wf.weekly["symbol"]) == {"EURUSD", "BTCUSDT"}
+    for s, wk in wf.weekly.groupby("symbol"):
+        assert (wk["week"] >= first[s]).all() and (wk["q"] > 0).all() and np.isfinite(wk["loss"]).all()
+
+
+def test_the_book_monitor_scores_only_the_logged_weeks(synthetic_panels, books_wf, tmp_path):
+    """Three weeks of logged decisions are not yet four scored weeks (the monitor waits); eight weeks score from the
+    first logged decision on."""
+    engine = VolEngine(books_config()).fit(synthetic_panels, as_of=START.tz_convert("UTC"))
+    engine = engine.fit(synthetic_panels, as_of=ANCHOR)
+    at = pd.Timestamp("2025-04-20 12:00", tz="UTC")
+    d = books_wf.decisions.assign(target_w=books_wf.decisions["held_w"])        # what live logs: the weight held
+    log = ForecastLog(tmp_path)
+    log.append_decisions(d[(d["bar"] >= at - pd.Timedelta(weeks=3)) & (d["bar"] < at)])
+    book = engine.monitor(synthetic_panels, at=at, log=log).flags.query("monitor == 'book_on_target'")
+    assert len(book) == 2 and (book["action"] == str(Action.WAIT)).all() and book["value"].isna().all()
+    log.append_decisions(d[(d["bar"] >= at - pd.Timedelta(weeks=8)) & (d["bar"] < at)])
+    weeks = engine._logged_weekly(synthetic_panels, log.decisions(at - pd.Timedelta(weeks=13), at),
+                                  at - pd.Timedelta(weeks=13), at)
+    first = log.decisions(at - pd.Timedelta(weeks=13), at).groupby("symbol")["bar"].min()
+    for s, wk in weeks.groupby("symbol"):
+        assert 5 <= len(wk) <= 8 and (wk.index >= first[s]).all() and (wk["q"] > 0).all()
+    book = engine.monitor(synthetic_panels, at=at, log=log).flags.query("monitor == 'book_on_target'")
+    assert np.isfinite(book["value"]).all() and (book["action"] != str(Action.WAIT)).all()
+
+
+def test_the_ridge_monitor_waits_for_thirteen_weeks_of_scored_forecasts(synthetic_panels, synthetic_calendar,
+                                                                        tmp_path, monkeypatch):
+    engine = VolEngine(ridge_config()).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
+    monkeypatch.setattr(engine_module, "RIDGE_QLIKE_RATIO", dict.fromkeys(engine_module.RIDGE_QLIKE_RATIO, 0.0))
+    log = ForecastLog(tmp_path)
+    for at in pd.date_range("2025-04-14 00:05", "2025-04-15 00:05", freq="h", tz="UTC"):    # one day of forecasts
+        log.append_forecasts(engine.forecast(synthetic_panels, at=at, calendar=synthetic_calendar).frame)
+    report = engine.monitor(synthetic_panels, at=pd.Timestamp("2025-04-15 03:00", tz="UTC"),
+                            calendar=synthetic_calendar, log=log)
+    ridge = report.flags.query("monitor == 'ridge_still_earning'")
+    assert len(ridge) == 2 and (ridge["action"] == str(Action.WAIT)).all() and np.isfinite(ridge["value"]).all()
+    assert not report.paused                                                    # every ratio is over a 0 threshold
+
+
+def test_walk_forward_ignores_the_live_pauses(synthetic_panels, synthetic_calendar):
+    base = ridge_config()
+    config = VolConfig(symbols=base.symbols, pool=base.pool, basket=base.basket, forecaster=base.forecaster,
+                       book={"EURUSD": BookConfig(kind=BookKind.BAND, forecaster=SpanForecaster.RIDGE_POOLED,
+                                                  allow_any_class=True)})
+    engine = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
+    paused = engine.apply(MonitorReport(pd.DataFrame(columns=FLAG_COLUMNS), {"EURUSD": ANCHOR}))
+    wf = paused.walk_forward(synthetic_panels, ANCHOR, ANCHOR + pd.Timedelta(days=4), calendar=synthetic_calendar)
+    h1 = wf.forecasts.frame.query("symbol == 'EURUSD' and horizon == 'h1'")
+    assert (h1["model"] == "ridge_pooled").all() and not h1["reason"].str.contains("paused").any()
+    assert (wf.decisions["model"] == "ridge_pooled").all()
+    at = ANCHOR + pd.Timedelta(days=2, hours=1, minutes=5)
+    live = paused.forecast(synthetic_panels, at=at, calendar=synthetic_calendar).frame
+    assert live.query("symbol == 'EURUSD' and horizon == 'h1'")["reason"].str.contains("paused").all()
+    decision = paused.target(synthetic_panels, {}, at=at, calendar=synthetic_calendar).frame.set_index("symbol")
+    assert decision.loc["EURUSD", "model"] == "har_seasonal" and "paused" in decision.loc["EURUSD", "reason"]
+
+
+def test_the_monitor_replay_sizes_the_book_with_the_held_targets(synthetic_panels):
+    """σ*² a hundred times the replay's own: the replayed book sits at the cap and q falls far under 1, so the replay
+    used the held σ*², not one it measured itself."""
+    config = VolConfig(symbols=("BTCUSDT",), book=BookConfig())
+    state = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR).state
+    big = {s: BookTargets({c: 100 * v for c, v in t.variance.items()}, t.measured_at) for s, t in state.targets.items()}
+    engine = VolEngine(config, dataclasses.replace(state, targets=big))
+    at = pd.Timestamp("2025-04-20 12:00", tz="UTC")
+    q = engine.monitor(synthetic_panels, at=at).flags.set_index("monitor").loc[str(Monitor.BOOK), "value"]
+    plain = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR).monitor(synthetic_panels, at=at)
+    assert q < 0.5 < plain.flags.set_index("monitor").loc[str(Monitor.BOOK), "value"]
+
+
+def test_target_raises_when_no_booked_symbol_can_decide(synthetic_panels):
+    engine = VolEngine(books_config()).fit(synthetic_panels, as_of=ANCHOR)
+    with pytest.raises(StaleStateError):
+        engine.target(synthetic_panels, {}, at=ANCHOR + pd.Timedelta(days=90))
+    one = engine.target({"BTCUSDT": synthetic_panels["BTCUSDT"]}, {}, at=pd.Timestamp("2025-04-15 14:05", tz="UTC"))
+    assert list(one.frame["symbol"]) == ["BTCUSDT"] and isinstance(one.failed["EURUSD"], PanelError)
+    unbooked = VolEngine(VolConfig(symbols=("BTCUSDT",), book=None)).fit(synthetic_panels, as_of=ANCHOR)
+    with pytest.raises(VolError, match="no books"):
+        unbooked.target(synthetic_panels, {}, at=pd.Timestamp("2025-04-15 14:05", tz="UTC"))
+
+
+def _skipping(monkeypatch, symbol: str, skip: set) -> None:
+    """``span_window`` finds no training window for ``symbol`` at the anchors in ``skip`` (its book is skipped there)."""
+    real = engine_module.span_window
+    monkeypatch.setattr(engine_module, "span_window", lambda gap, inst, anchor, months: (
+        None if inst.name == symbol and anchor in skip else real(gap, inst, anchor, months)))
+
+
+def test_targets_carry_over_one_skipped_refit_alike_live_and_in_walk_forward(synthetic_panels, monkeypatch):
+    _skipping(monkeypatch, "BTCUSDT", {A1})
+    config = VolConfig(symbols=("BTCUSDT",), book=BookConfig())
+    wf = VolEngine(config).walk_forward(synthetic_panels, START, pd.Timestamp("2025-05-10", tz=NY))
+    st = {s.anchor: s for s in wf.states}
+    first = st[START.tz_convert("UTC")].targets["BTCUSDT"]
+    assert "BTCUSDT" not in st[A1].targets and st[A2].targets["BTCUSDT"] == first
+    live = VolEngine(config)
+    for a in (START.tz_convert("UTC"), A1, A2):
+        live = live.fit(synthetic_panels, as_of=a)
+    assert live.state.targets["BTCUSDT"] == first
+
+
+def test_targets_measured_again_after_two_skipped_refits_size_the_book_alike(synthetic_panels, monkeypatch):
+    """Neither state before A3 holds σ*², so A3 measures it again, live and in walk-forward, and the walk-forward book
+    sizes each window with its own state's σ*²."""
+    _skipping(monkeypatch, "BTCUSDT", {A1, A2})
+    config = VolConfig(symbols=("BTCUSDT",), book=BookConfig())
+    wf = VolEngine(config).walk_forward(synthetic_panels, START, pd.Timestamp("2025-06-20", tz=NY))
+    st = {s.anchor: s for s in wf.states}
+    first, again = st[START.tz_convert("UTC")].targets["BTCUSDT"], st[A3].targets["BTCUSDT"]
+    assert again != first and again.measured_at == A3
+    d = wf.decisions.set_index("bar")
+    assert (d.loc[d.index >= A3, "target_var"] == again.variance[Cadence.DAILY]).all()
+    assert (d.loc[d.index < A1, "target_var"] == first.variance[Cadence.DAILY]).all()
+    live = VolEngine(config)
+    for a in (START.tz_convert("UTC"), A1, A2, A3):
+        live = live.fit(synthetic_panels, as_of=a)
+    bar = pd.Timestamp("2025-06-02 09:00", tz=NY).tz_convert("UTC")
+    dec = live.target(synthetic_panels, {}, at=bar + H + pd.Timedelta(minutes=5)).frame.iloc[0]
+    assert dec["trade"] and dec["target_w"] == pytest.approx(d.loc[bar, "target_w"], rel=1e-12)
+
+
+def test_a_refit_at_a_held_anchor_keeps_the_targets(synthetic_panels):
+    config = VolConfig(symbols=("BTCUSDT",), book=BookConfig())
+    engine = VolEngine(config)
+    for a in (START.tz_convert("UTC"), A1, A2):
+        engine = engine.fit(synthetic_panels, as_of=a)
+    first = engine.state.targets["BTCUSDT"]
+    assert first.measured_at == START.tz_convert("UTC")
+    again = engine.fit(synthetic_panels, as_of=A1)                                # replaces the previous state
+    assert again.previous.anchor == A1 and again.previous.targets["BTCUSDT"] == first
+    alone = VolEngine(config, engine.state).fit(synthetic_panels, as_of=A2)        # replaces the only held state
+    assert alone.state.targets["BTCUSDT"] == first
+
+
+def test_the_span_ridge_split_counts_origins_and_panels_need_a_finite_rv(synthetic_panels):
+    train = np.r_[np.arange(0, 100), np.arange(150, 250)]                          # a hole in the training origins
+    fit, cal = calibration_split(train, np.arange(300) + 5)
+    assert len(cal) == 30 and cal[0] == train[170] and fit.max() + 5 < cal[0]
+    panels = dict(synthetic_panels)
+    rv = panels["EURUSD"]["rv"].to_numpy().copy()
+    rv[len(rv) // 2] = np.nan
+    panels["EURUSD"] = panels["EURUSD"].assign(rv=rv)
+    state = VolEngine(books_config()).fit(panels, as_of=ANCHOR).state
+    assert "rv is not finite" in state.skipped["EURUSD"] and "rv is not finite" in state.book_skipped["EURUSD"]
+    assert "BTCUSDT" in state.fits and "BTCUSDT" in state.targets

@@ -127,13 +127,14 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
 - **Stale feed.** A symbol fails with `StaleDataError` when more than `max_missing_hours` (default 2) scheduled hours
   have closed since its latest bar: the feed has stopped. A weekend or a passed closure is not a missing hour.
 - **Unusable inputs fail the symbol.** A panel that is missing, empty or malformed (without the columns F1 or B3 read,
-  or an index that is not timezone-aware, sorted and unique) fails its symbol with `PanelError` in `fit`,
-  `forecast` and `walk_forward`; a forecast that comes out non-finite (under a week of bars before the bar) is a
+  an index that is not timezone-aware, sorted and unique, or an `rv` that is not finite) fails its symbol with
+  `PanelError` in `fit`, `forecast`, `target` and `walk_forward`; a forecast that comes out non-finite (under a week of bars before the bar) is a
   failure too, not a NaN row. The schedule reaches past a long closure (up to 180 days) to the bars a forecast covers.
 - **One symbol never stops the others.** A refit fits every symbol it can and names each other one, with the reason, in
   `state.skipped` (no panel, under 4 weeks of training bars, flat prices), and each ridge model it cannot fit in
-  `state.ridge_skipped`; `fit` raises `PanelError` only when no symbol can be fitted. `forecast` returns the symbols it could forecast and maps each other one to its error in
-  `failed` (`StaleDataError`, `PanelError`, ...); it raises the first symbol's error only when every symbol failed.
+  `state.ridge_skipped`; `fit` raises `PanelError` only when no symbol can be fitted. `forecast` and `target` return
+  the symbols they could serve and map each other one to its error in `failed` (`StaleDataError`, `PanelError`, ...);
+  they raise the first symbol's error only when every symbol failed.
   `walk_forward` names a symbol without a panel, with an empty one or never forecast in `forecasts.failed`.
 - **Units.** `variance` is the sum of squared hourly log returns expected over the horizon (not annualised).
 - **Refits.** Every 28 days at Monday 00:00 New York on the grid `anchor_origin` + 28k days (default 2025-03-03, the
@@ -200,9 +201,12 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   reads B3 (plus the week's release count and a major-release flag for the weekly span) and the class dummies, with α
   tuned on an 85/15 split, then refitted on every training origin. V3 falls back to F1's span model per origin like the
   forecasts do (calendar coverage, basket panels, a paused ridge).
-- **Target σ*².** Measured once, at the run's first refit: the mean span variance over the 12 months before it
-  (`TargetMode.TRAILING_12M`), or a fixed annual vol over the decisions per year (`TargetMode.FIXED_ANNUAL`). Later
-  states carry it, so a deployment keeps the σ*² of its first refit; a fresh start measures its own.
+- **Target σ*².** Measured once, at the first refit that books the symbol: the mean span variance over the 12 months
+  before it (`TargetMode.TRAILING_12M`), or a fixed annual vol over the decisions per year
+  (`TargetMode.FIXED_ANNUAL`). Each later refit carries it from the latest of the two states before it that holds it
+  (live: the held states, whichever anchor is refitted) and measures it again only when neither does; walk-forward
+  follows the same rule and sizes each window with its own state's σ*². A deployment keeps the σ*² of its first
+  refit; a fresh start measures its own.
 - **Training spans close by the anchor.** A training origin counts once its whole span has closed by the anchor
   (t + 7 days no later than the last hour closed by it, for the weekly span), never because the panel shows the market
   stayed shut after the anchor. The study counted origins whose week ended while the market was shut across the anchor,
@@ -213,25 +217,31 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   exceeds the band; a flat or missing position builds at the target. `target` answers at the latest closed bar: `trade`,
   `target_w` (the held weight when not trading), and `reason` (not a decision bar, the reopen, or why the span model is
   not the configured one).
-- **Cost and yardstick.** Cost per bar = |Δw| × half the bar's median spread in points ÷ the close (NaN without a
-  `spread` column, or `BookConfig(spread=...)` in points). The weekly yardstick: q = realised weekly variance ÷ σ*²
-  (weekly), the tracking loss, P&L, cost, net and turnover.
+- **Cost and yardstick.** Cost = |Δw| × half the median spread of the bar the trade executes in (the bar after the
+  decision), in points, ÷ that bar's close (NaN without a `spread` column, or `BookConfig(spread=...)` in points). The
+  weekly yardstick, over the weeks that hold a position from their first bar: q = √(realised weekly variance ÷ σ*²
+  (weekly)), the tracking loss (ln q)², P&L, cost, net and turnover.
 
 ## Monitors
 
-`engine.monitor(panels, at, calendar, log)` reads the last 13 weeks from the log, or replays them without one:
+`engine.monitor(panels, at, calendar, log)` reads the last 13 weeks from the log, or, without one, replays them (the
+refits of those weeks, the book sized with the held states' σ*²):
 
 | monitor | value | flags when |
 |---|---|---|
 | `ridge_still_earning` | 13-week QLIKE of `variance_ridge` over `variance_f1` at 1h | above fx 1.07, index 1.01, metal 0.98, crypto 0.99 |
-| `book_on_target` | median weekly q over the last 4 weeks | outside fx 0.83-1.06, index 0.79-1.10, metal 0.86-1.12, crypto 0.86-1.05 |
+| `book_on_target` | median weekly q over the last 4 weeks the book held a position | outside fx 0.83-1.06, index 0.79-1.10, metal 0.86-1.12, crypto 0.86-1.05 |
 | `state_freshness` | days since the last refit | over 35 (over two refit periods raises `StaleStateError`) |
 
 The thresholds are the class's test-window 95th percentiles and bands from the study. Under `Fallback.AUTO` a tripped
 ridge monitor pauses the symbol's ridge (forecasts and the V3 span go to F1, `reason` says so); the ridge is still
 computed while paused, so the monitor keeps scoring it, and the pause lifts when a state newer than the one live at the
-trip scores at or under the threshold (never on no scored rows). `apply` puts a report's pauses into the engine and
-`save` keeps them next to the state (`monitor.json`). A book flag is a prompt to check the feed and the clock first.
+trip scores at or under the threshold. The thresholds are percentiles of 13-week ratios, so the ridge monitor acts
+only when the scored forecasts span at least 12 of the 13 weeks, and the book monitor needs 4 weeks; until then the
+action is `wait` and a pause stays as it is. The pauses apply to the live calls (`forecast`, `target`) only:
+`walk_forward` ignores them, so a research run never depends on a live engine's monitor. `apply` puts a report's
+pauses into the engine and `save` keeps them next to the state (`monitor.json`). A book flag is a prompt to check the
+feed and the clock first.
 `ForecastLog` keeps one parquet file a month per kind; a row issued again for the same key replaces the earlier one.
 
 ## Performance

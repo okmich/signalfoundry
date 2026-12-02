@@ -3,15 +3,19 @@
 - **Ridge still earning:** the rolling 13-week QLIKE of the configured ridge (F2, or F3) over F1's at 1h. Above the
   class's test-window 95th percentile (fx 1.07, index 1.01, metal 0.98, crypto 0.99) it flags, and with
   ``Fallback.AUTO`` the symbol switches to F1 (forecasts and the V3 span) until the monitor clears after a later refit.
-- **Book on target:** the rolling 4-week median of the weekly risk ratio q. Outside the class band (fx 0.83-1.06,
-  index 0.79-1.10, metal 0.86-1.12, crypto 0.86-1.05) it flags: check the feed and the clock before the model.
+  The thresholds are percentiles of 13-week ratios, so the monitor acts only when the scored forecasts span at least
+  12 of the 13 weeks (a weekend or holiday at either edge allowed); until then it waits.
+- **Book on target:** the rolling 4-week median of the weekly risk ratio q, over the weeks the book held a position
+  from their start. Outside the class band (fx 0.83-1.06, index 0.79-1.10, metal 0.86-1.12, crypto 0.86-1.05) it
+  flags: check the feed and the clock before the model. With fewer than 4 such weeks it waits.
 - **State freshness:** the last refit older than 35 days flags; older than two refit periods raises
   ``StaleStateError``.
 
 The bands are step 0's, measured on the 17 symbols and, for crypto, on BTC and ETH over the test window.
 
 ``ForecastLog`` keeps every forecast and book decision next to the state, one parquet file a month per kind, so the
-monitors read what was actually issued; without a log the engine replays the last 13 weeks.
+monitors read what was actually issued; without a log the engine replays the last 13 weeks, sizing the book with the
+held states' σ*².
 """
 from __future__ import annotations
 
@@ -34,6 +38,7 @@ BOOK_Q_BAND: Mapping[AssetClass, tuple[float, float]] = MappingProxyType({
     AssetClass.FX: (0.83, 1.06), AssetClass.INDEX: (0.79, 1.10), AssetClass.METAL: (0.86, 1.12),
     AssetClass.CRYPTO: (0.86, 1.05)})
 RIDGE_WINDOW = pd.Timedelta(weeks=13)
+RIDGE_MIN_SPAN = pd.Timedelta(weeks=12)       # the scored rows must span this much of the window to act on
 BOOK_WEEKS = 4
 REFIT_FLAG_AGE = pd.Timedelta(days=35)
 FLAG_COLUMNS = ["symbol", "monitor", "value", "low", "high", "action"]
@@ -50,6 +55,7 @@ class Action(enum.StrEnum):
     FLAG = "flag"
     FALL_BACK = "fall back to F1"
     CLEARED = "back on the ridge"
+    WAIT = "wait"                             # too little scored history to act on (a pause stays as it is)
 
 
 @dataclass(frozen=True)
@@ -70,16 +76,31 @@ def qlike(realised: np.ndarray, forecast: np.ndarray) -> np.ndarray:
     return ratio - np.log(ratio) - 1.0
 
 
+def _scored(rows: pd.DataFrame) -> np.ndarray:
+    """Rows with a positive realised value and both forecasts."""
+    if rows.empty:
+        return np.zeros(len(rows), dtype=bool)
+    v = rows["realised"].to_numpy(dtype=np.float64)
+    return (np.isfinite(v) & (v > 0) & np.isfinite(rows["variance_ridge"].to_numpy(dtype=np.float64))
+            & np.isfinite(rows["variance_f1"].to_numpy(dtype=np.float64)))
+
+
 def ridge_ratio(rows: pd.DataFrame) -> float:
     """Mean QLIKE of the ridge's forecasts over F1's on the same 1h rows (columns ``variance_ridge``, ``variance_f1``,
     ``realised``), whichever was issued; NaN without a scored row."""
-    ok = np.isfinite(rows["realised"].to_numpy(dtype=np.float64)) & (rows["realised"].to_numpy() > 0)
+    ok = _scored(rows)
     if not ok.any():
         return float("nan")
     v = rows["realised"].to_numpy(dtype=np.float64)[ok]
     ridge = np.mean(qlike(v, rows["variance_ridge"].to_numpy(dtype=np.float64)[ok]))
     f1 = np.mean(qlike(v, rows["variance_f1"].to_numpy(dtype=np.float64)[ok]))
     return float(ridge / f1) if f1 > 0 else float("nan")
+
+
+def scored_span(rows: pd.DataFrame) -> pd.Timedelta:
+    """Time from the first scored row's bar to the last one's (zero with fewer than two)."""
+    bars = pd.DatetimeIndex(rows["bar"])[_scored(rows)] if not rows.empty else pd.DatetimeIndex([])
+    return bars.max() - bars.min() if len(bars) > 1 else pd.Timedelta(0)
 
 
 def book_q(weekly: pd.DataFrame) -> float:

@@ -271,10 +271,17 @@ def span_ridge_rows(window: SpanWindow, cadence: Cadence, holidays: HolidayDates
     if cadence is Cadence.WEEKLY:
         x = np.c_[x, week_events(work.index, releases)]
     y, train = span_targets(window, cadence)
-    end = span_end(work.index, inst, cadence)
-    cut = train[0] + int((1 - CAL_SHARE) * len(train))
-    fit = train[(train < cut) & (end[train] < cut)]
-    return SpanRidgeRows(inst.name, inst, x, y[:, None], train, fit, train[train >= cut])
+    if len(train) < 2:
+        raise PanelError(f"{inst.name}: no {cadence} span closed by {window.anchor} in the training window")
+    fit, cal = calibration_split(train, span_end(work.index, inst, cadence))
+    return SpanRidgeRows(inst.name, inst, x, y[:, None], train, fit, cal)
+
+
+def calibration_split(train: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The 85/15 time split of the training origins, by count (the origins may have holes): the fit origins whose span
+    ends before the calibration part starts, and the calibration origins. ``end``: each row's last span row."""
+    cut = train[int((1 - CAL_SHARE) * len(train))]
+    return train[(train < cut) & (end[train] < cut)], train[train >= cut]
 
 
 def span_columns(cadence: Cadence) -> tuple[str, ...]:
@@ -386,14 +393,19 @@ def simulate(gap_panel: pd.DataFrame, rows: np.ndarray, w: np.ndarray, rate: np.
                          "cost": cost, "dw": moved}, index=gap_panel.index)
 
 
-def weekly(book: pd.DataFrame, week_rows: np.ndarray, target_week_var: float) -> pd.DataFrame:
+def weekly(book: pd.DataFrame, week_rows: np.ndarray, target_week_var: float | np.ndarray) -> pd.DataFrame:
     """Week k = bars in (week_rows[k], week_rows[k + 1]]: realised variance, q = sqrt(variance / target), tracking loss
-    (ln q)², P&L, cost, net and turnover."""
+    (ln q)², P&L, cost, net and turnover. A week whose first bar holds no position yet (before the first decision) is
+    left out. ``target_week_var``: one σ*² for every week, or one per week_rows entry."""
     c = book[["var", "pnl", "cost", "dw"]].fillna(0.0).cumsum()
     a, b = week_rows[:-1], week_rows[1:]
+    held = np.isfinite(book["w"].to_numpy(dtype=np.float64)[a + 1])
+    target = np.broadcast_to(np.asarray(target_week_var, dtype=np.float64), week_rows.shape)[:-1][held]
+    a, b = a[held], b[held]
     out = pd.DataFrame({col: c[col].to_numpy()[b] - c[col].to_numpy()[a] for col in c.columns}, index=book.index[a])
-    out["q"] = np.sqrt(out["var"] / target_week_var)
-    out["loss"] = np.log(out["q"]) ** 2
+    out["q"] = np.sqrt(out["var"] / target)
+    with np.errstate(divide="ignore"):
+        out["loss"] = np.log(out["q"]) ** 2                    # infinite for a week held flat (q = 0)
     out["net"] = out["pnl"] - out["cost"]
     return out.rename(columns={"dw": "turnover"})
 
