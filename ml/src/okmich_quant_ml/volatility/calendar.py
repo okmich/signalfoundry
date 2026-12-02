@@ -29,6 +29,7 @@ from types import MappingProxyType
 import numpy as np
 import pandas as pd
 
+from okmich_quant_ml.volatility.clock import HOUR_CLOCK
 from okmich_quant_ml.volatility.errors import CalendarCoverageError
 
 NY = "America/New_York"
@@ -144,7 +145,7 @@ class ReleaseCalendar:
         why[~ok] = [f"the calendar covers until {self._end}, the inputs need {pd.Timestamp(int(u), tz='UTC')}"
                     for u in until[~ok]]
         if len(starts):
-            m0, m1 = _ny_months(starts).asi8, _ny_months(until).asi8
+            m0, m1 = HOUR_CLOCK.fields(starts).ny_month, HOUR_CLOCK.fields(until).ny_month
             fetched = np.array(sorted(m.ordinal for m in self.fetched_months), dtype=np.int64)
             for d in range(int((m1 - m0).max()) + 1):
                 month = m0 + d
@@ -171,6 +172,7 @@ class HolidayDates:
     dates: Mapping[HolidayCentre, frozenset[dt.date]]
     first_year: int
     last_year: int
+    _day_numbers: Mapping[HolidayCentre, np.ndarray] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         missing = [c for c in HolidayCentre if c not in self.dates]
@@ -178,6 +180,8 @@ class HolidayDates:
             raise ValueError(f"holiday dates lack {missing}")
         object.__setattr__(self, "dates", MappingProxyType({HolidayCentre(c): frozenset(d)
                                                             for c, d in self.dates.items()}))
+        object.__setattr__(self, "_day_numbers", MappingProxyType({
+            c: np.sort(np.array(sorted(d), dtype="datetime64[D]").astype(np.int64)) for c, d in self.dates.items()}))
 
     @classmethod
     def standard(cls, first_year: int = 2010, last_year: int = 2040) -> "HolidayDates":
@@ -198,17 +202,21 @@ class HolidayDates:
     def flags(self, days: np.ndarray) -> np.ndarray:
         """(n, 3) 1.0 where the trading-day date is a holiday of each centre (``HolidayCentre`` order), NaN where the
         date is NaT. Raises ``CalendarCoverageError`` for a date outside the covered years."""
-        days = pd.DatetimeIndex(days)
-        ok = ~days.isna()
-        years = days.year[ok]
+        days = np.asarray(days)
+        if not np.issubdtype(days.dtype, np.datetime64):
+            days = pd.DatetimeIndex(days).to_numpy(dtype="datetime64[ns]")
+        days = days.astype("datetime64[D]")
+        ok = ~np.isnat(days)
+        years = days[ok].astype("datetime64[Y]").astype(np.int64) + 1970
         if len(years) and (years.min() < self.first_year or years.max() > self.last_year):
             raise CalendarCoverageError(f"holiday dates cover {self.first_year}-{self.last_year}, the inputs need "
                                         f"{years.min()}-{years.max()}")
         out = np.full((len(days), len(HolidayCentre)), np.nan)
-        dates = days.date
+        numbers = days[ok].astype(np.int64)
         for j, c in enumerate(HolidayCentre):
-            hset = self.dates[c]
-            out[ok, j] = [1.0 if d in hset else 0.0 for d in dates[ok]]
+            known = self._day_numbers[c]
+            pos = np.minimum(np.searchsorted(known, numbers), max(len(known) - 1, 0))
+            out[ok, j] = (known[pos] == numbers).astype(float) if len(known) else 0.0
         return out
 
 

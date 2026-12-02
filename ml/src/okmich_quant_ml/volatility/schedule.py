@@ -21,10 +21,10 @@ import enum
 import numpy as np
 import pandas as pd
 
+from okmich_quant_ml.volatility.clock import HOUR_CLOCK, ClockFields
 from okmich_quant_ml.volatility.errors import ClockError
 from okmich_quant_ml.volatility.instruments import Instrument
-from okmich_quant_core.market_session import trading_day
-from okmich_quant_ml.volatility.panel import FIVE_MIN, MIN_SUB, NY, clock_arrays, kept_mask
+from okmich_quant_ml.volatility.panel import FIVE_MIN, MIN_SUB, NY, clock_arrays_of, kept_of
 
 ANCHOR_ORIGIN = pd.Timestamp("2025-03-03 00:00", tz=NY)
 REFIT_DAYS = 28
@@ -108,9 +108,9 @@ def closure_windows(closures: pd.DataFrame | None) -> np.ndarray:
     return np.array(merged, dtype=np.int64)
 
 
-def _open_time(hours: pd.DatetimeIndex, windows: np.ndarray) -> np.ndarray:
+def _open_time(hours: pd.DatetimeIndex | np.ndarray, windows: np.ndarray) -> np.ndarray:
     """Nanoseconds of each hour [t, t + 1 h) outside the closure windows (merged, see ``closure_windows``)."""
-    t0 = hours.as_unit("ns").asi8
+    t0 = hours.as_unit("ns").asi8 if isinstance(hours, pd.DatetimeIndex) else np.asarray(hours, dtype=np.int64)
     t1 = t0 + HOUR.value
     closed = np.zeros(len(hours), dtype=np.int64)
     if len(hours):
@@ -119,18 +119,31 @@ def _open_time(hours: pd.DatetimeIndex, windows: np.ndarray) -> np.ndarray:
     return HOUR.value - np.minimum(closed, HOUR.value)
 
 
+def _schedule(instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp,
+              closures: pd.DataFrame | None) -> tuple[np.ndarray, ClockFields]:
+    """``schedule_grid`` as UTC nanoseconds, with the bars' clock fields."""
+    t0, t1 = start.tz_convert("UTC").as_unit("ns").value, end.tz_convert("UTC").as_unit("ns").value
+    hours = np.arange(-(-t0 // HOUR.value) * HOUR.value, t1 + 1, HOUR.value, dtype=np.int64)
+    f = HOUR_CLOCK.fields(hours)
+    keep = kept_of(f, instrument)
+    if not instrument.is_crypto:
+        keep &= f.weekday < 5
+    windows = closure_windows(closures)
+    if len(windows):
+        keep &= _open_time(hours, windows) >= MIN_OPEN.value
+    at = np.flatnonzero(keep)
+    return hours[at], f.take(at)
+
+
 def schedule_grid(instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp,
                   closures: pd.DataFrame | None = None) -> pd.DatetimeIndex:
     """The instrument's scheduled hourly bars (bar opens, UTC) in [start, end]: kept slots on trading days (Monday to
     Friday trading days on non-crypto), less the hours ``closures`` leave with under 50 open minutes."""
-    hours = pd.date_range(start.tz_convert("UTC").ceil("h"), end.tz_convert("UTC"), freq="h")
-    keep = kept_mask(hours, instrument)
-    if not instrument.is_crypto:
-        keep &= trading_day(hours).dayofweek < 5
-    windows = closure_windows(closures)
-    if len(windows):
-        keep &= _open_time(hours, windows) >= MIN_OPEN.value
-    return hours[keep]
+    return _utc_index(_schedule(instrument, start, end, closures)[0])
+
+
+def _utc_index(stamps: np.ndarray) -> pd.DatetimeIndex:
+    return pd.DatetimeIndex(stamps.view("datetime64[ns]")).tz_localize("UTC")
 
 
 class ScheduleGrid:
@@ -144,21 +157,24 @@ class ScheduleGrid:
     def __init__(self, instrument: Instrument, start: pd.Timestamp, end: pd.Timestamp,
                  closures: pd.DataFrame | None = None, ahead: int = 0):
         lookahead = LOOKAHEAD
-        self.grid = schedule_grid(instrument, start - LOOKBACK, end + lookahead, closures)
-        while len(self.grid) - self.grid.searchsorted(end, side="right") < ahead and lookahead < MAX_LOOKAHEAD:
+        end_ns = end.tz_convert("UTC").as_unit("ns").value
+        ns, fields = _schedule(instrument, start - LOOKBACK, end + lookahead, closures)
+        while len(ns) - np.searchsorted(ns, end_ns, side="right") < ahead and lookahead < MAX_LOOKAHEAD:
             lookahead = min(2 * lookahead, MAX_LOOKAHEAD)
-            self.grid = schedule_grid(instrument, start - LOOKBACK, end + lookahead, closures)
-        self.clock = clock_arrays(self.grid)
+            ns, fields = _schedule(instrument, start - LOOKBACK, end + lookahead, closures)
+        self._ns = ns
+        self.grid = _utc_index(ns)
+        self.clock = clock_arrays_of(fields, ns)
 
     def _next(self, origins: pd.DatetimeIndex) -> np.ndarray:
-        return self.grid.searchsorted(origins, side="right")
+        return np.searchsorted(self._ns, origins.as_unit("ns").asi8, side="right")
 
     def next_bar(self, origins: pd.DatetimeIndex) -> np.ndarray:
         """The scheduled bar after each origin, as UTC nanoseconds (the minimum int64 where the grid ends first)."""
         p = self._next(origins)
         out = np.full(len(origins), np.iinfo(np.int64).min)
         ok = p < len(self.grid)
-        out[ok] = self.grid.asi8[p[ok]]
+        out[ok] = self._ns[p[ok]]
         return out
 
     def next_opens(self, origins: pd.DatetimeIndex, k: int) -> np.ndarray:
@@ -167,7 +183,23 @@ class ScheduleGrid:
         p = self._next(origins)[:, None] + np.arange(k)
         out = np.full(p.shape, np.iinfo(np.int64).min)
         ok = p < len(self.grid)
-        out[ok] = self.grid.asi8[p[ok]]
+        out[ok] = self._ns[p[ok]]
+        return out
+
+    def sum_within(self, values: np.ndarray, origins: pd.DatetimeIndex, span: pd.Timedelta) -> np.ndarray:
+        """Σ values over the scheduled bars opening in (t, t + span] after each origin t (values aligned to ``grid``);
+        NaN where the grid ends first or a value in the window is NaN. Each window is summed on its own, so a value
+        outside it (NaN where a block leaves the profile unset) never reaches it."""
+        p = self._next(origins)
+        q = np.searchsorted(self._ns, (origins + span).as_unit("ns").asi8, side="right")
+        out = np.full(len(origins), np.nan)
+        ok = q < len(self._ns)
+        filled = ok & (q > p)
+        out[ok & (q == p)] = 0.0
+        if filled.any():
+            bounds = np.empty(2 * int(filled.sum()), dtype=np.int64)
+            bounds[0::2], bounds[1::2] = p[filled], q[filled]
+            out[filled] = np.add.reduceat(np.asarray(values, dtype=np.float64), bounds)[0::2]
         return out
 
     def sum_next(self, values: np.ndarray, origins: pd.DatetimeIndex, h: int) -> np.ndarray:

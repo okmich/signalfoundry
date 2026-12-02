@@ -12,7 +12,14 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
   scheduled releases ahead and a cross-asset factor. Outputs per symbol, bar and horizon (1h, 4h, next trading day):
   the forecast `variance`, the bar's `expected` variance from the clock, `rv_star` (realised ÷ expected), `surprise`
   (realised ÷ the 1-step forecast made a bar earlier), and the `model` that produced it.
-- **Vol targeting** (books that size positions to a variance target) arrives with a later build step.
+- **Vol targeting.** A book holds the weight w = min(√(σ*² / σ̂²), 3) that keeps a position's variance over the coming
+  span at the target σ*², where σ̂² is the span forecast (the next trading day, or the next 7 days) made on the panel
+  with the weekend gap added. V1 sizes once a day at the 09:00 New York bar (or once a week, at the week's first) on
+  F1's span model; V2 checks every hour on F1's span model and trades only when the target leaves a 20% band around the
+  weight held; V3 does the same on the pooled span ridge (B3 inputs plus asset-class dummies). Index and FX bands skip
+  the checks whose next bar opens at 18:00 or 19:00 New York (the reopen).
+- **Monitors.** Whether the ridge still beats F1, whether the book still delivers its target risk, and whether the
+  state is fresh; a ridge that stops earning hands the symbol to F1 until a later refit earns it back.
 
 ## Inputs
 
@@ -58,8 +65,10 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
 | state (`state.json` + `arrays.npz`, no pickle) | `state.py` | built |
 | B3 inputs (42), cross-asset factor | `inputs.py` | built, every column equals the study's to ≤ 1e-10 |
 | F2 (pooled ridge) and F3 (own ridge), α tuning | `forecasters.py` | built, equal the study to ≤ 1e-12 on all 25 symbols |
-| engine: `fit`, `forecast`, `walk_forward`, `save`, `load`, F1 fallback | `engine.py` | built (see Performance) |
-| books V1–V3, monitors | — | next |
+| engine: `fit`, `forecast`, `target`, `walk_forward`, `monitor`, `save`, `load`, F1 fallback | `engine.py` | built; live equals walk-forward to ≤ 1.3e-15 on the fixtures (25 symbols, two refits saved and reloaded) |
+| books V1–V3: span models, σ*², decisions, band, cost, weekly yardstick | `books.py` | built; weights and P&L equal the study's to ≤ 2e-13 on all 25 symbols, variance 4e-13, cost 5e-12 (one departure, see Books) |
+| monitors and the forecast log | `monitors.py` | built |
+| hour clock (each hour's clock fields computed once per process) | `clock.py` | built |
 
 ## Recipes
 
@@ -69,7 +78,7 @@ Research (walk-forward, out of sample only):
 import pandas as pd
 from okmich_quant_ml.volatility import FXPIG_INSTRUMENTS, VolConfig, VolEngine, hourly_panels
 
-from okmich_quant_ml.volatility import HolidayDates, MarketCalendar, ReleaseCalendar
+from okmich_quant_ml.volatility import ForecastLog, HolidayDates, MarketCalendar, ReleaseCalendar
 
 panels = hourly_panels(bars, FXPIG_INSTRUMENTS)              # stamps with their true timezone; all 25 for F2
 calendar = MarketCalendar(closures=closures, holidays=HolidayDates.standard(),
@@ -89,7 +98,19 @@ if (anchor := engine.due_anchor()) is not None:              # default now: the 
     engine = engine.fit(panels, as_of=anchor, calendar=calendar)   # keeps the held state as the previous one
     engine.save(state_dir)                                   # also a previous state this engine fitted
 forecast = engine.forecast(panels, calendar=calendar, emitted=last)   # at: now; last: the previous call's result
+decision = engine.target(panels, held, calendar=calendar)    # held: {symbol: weight now}; trade where decision says
+log = ForecastLog(state_dir / "log")
+log.append_forecasts(forecast.frame)
+log.append_decisions(decision.frame)
+report = engine.monitor(panels, calendar=calendar, log=log)  # daily is enough
+engine = engine.apply(report)                                # a tripped ridge monitor puts the symbol on F1
+engine.save(state_dir)                                       # the pauses are saved next to the state
 ```
+
+`walk_forward` returns the books as well: `wf.book` (per symbol and bar: weight held, P&L, variance, cost, |Δw|),
+`wf.weekly` (per week: realised variance, q, tracking loss, P&L, cost, net, turnover) and `wf.decisions` (every
+decision or check, its target, the weight held after it and whether it traded). A book's `trade` is the instruction;
+`target_w` is the weight to hold from the next bar.
 
 `calendar.closures` maps a symbol to its venue's closure windows (columns `start`, `end`, timezone-aware): holidays and
 early closes, which the caller knows in advance; it covers at least the next two weeks. Rebuild the two release files
@@ -162,12 +183,64 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
 - **Cross-asset factor.** The mean ln RV* of the basket symbols that have a bar at that hour: a closed or stale basket
   symbol simply drops out, identically in live and walk-forward. A refit reads the basket only up to the bars closed
   by its `as_of`.
+- **Choosing forecasters.** `forecaster` is keyed by symbol (`{symbol: {horizon: kind}}`, unset horizons are F1);
+  any other key raises `ValueError`. Every forecast row carries `variance_f1` (F1's forecast for the row) and
+  `variance_ridge` (the configured ridge's, NaN where none could be made).
+
+## Books
+
+- **Config.** `VolConfig(book=...)` takes one `BookConfig` for every symbol, a mapping per symbol, or None (no
+  books; the default is V1 daily). `BookConfig(kind, forecaster, cadence, band, cap, target, ...)`: `BookKind.DAILY`
+  (V1) or `BookKind.BAND` (V2 with `SpanForecaster.HAR_SEASONAL`, V3 with `SpanForecaster.RIDGE_POOLED`, which needs the
+  symbol in the pool). A band book is for index and metal symbols; FX and crypto showed no gain from it and need
+  `allow_any_class=True`. The weekly cadence is for daily books only.
+- **Span forecast.** σ̂² = Σ S over the span × exp(model) × smear, where S is the gap panel's seasonal profile; the
+  span is the next trading day's bars (a day of bars) or the bars opening in the next 7 days, on the schedule live
+  and on the next kept rows under `NextBars.PANEL`. F1's span model is OLS on the HAR inputs; the pooled span ridge
+  reads B3 (plus the week's release count and a major-release flag for the weekly span) and the class dummies, with α
+  tuned on an 85/15 split, then refitted on every training origin. V3 falls back to F1's span model per origin like the
+  forecasts do (calendar coverage, basket panels, a paused ridge).
+- **Target σ*².** Measured once, at the run's first refit: the mean span variance over the 12 months before it
+  (`TargetMode.TRAILING_12M`), or a fixed annual vol over the decisions per year (`TargetMode.FIXED_ANNUAL`). Later
+  states carry it, so a deployment keeps the σ*² of its first refit; a fresh start measures its own.
+- **Training spans close by the anchor.** A training origin counts once its whole span has closed by the anchor
+  (t + 7 days no later than the last hour closed by it, for the weekly span), never because the panel shows the market
+  stayed shut after the anchor. The study counted origins whose week ended while the market was shut across the anchor,
+  which it knew from later bars; this is the one departure from the study (HKG50's weekly book after the 2026-05-25
+  holiday anchor, weights 6.6e-4 apart; with the study's origins the numbers agree to 5e-15).
+- **Decisions.** V1 decides at the 09:00 New York bar (weekdays; every day on crypto), weekly at the first of them in
+  the week, and holds between them. A band book checks every hour and trades to the target when |ln(target / held)|
+  exceeds the band; a flat or missing position builds at the target. `target` answers at the latest closed bar: `trade`,
+  `target_w` (the held weight when not trading), and `reason` (not a decision bar, the reopen, or why the span model is
+  not the configured one).
+- **Cost and yardstick.** Cost per bar = |Δw| × half the bar's median spread in points ÷ the close (NaN without a
+  `spread` column, or `BookConfig(spread=...)` in points). The weekly yardstick: q = realised weekly variance ÷ σ*²
+  (weekly), the tracking loss, P&L, cost, net and turnover.
+
+## Monitors
+
+`engine.monitor(panels, at, calendar, log)` reads the last 13 weeks from the log, or replays them without one:
+
+| monitor | value | flags when |
+|---|---|---|
+| `ridge_still_earning` | 13-week QLIKE of `variance_ridge` over `variance_f1` at 1h | above fx 1.07, index 1.01, metal 0.98, crypto 0.99 |
+| `book_on_target` | median weekly q over the last 4 weeks | outside fx 0.83-1.06, index 0.79-1.10, metal 0.86-1.12, crypto 0.86-1.05 |
+| `state_freshness` | days since the last refit | over 35 (over two refit periods raises `StaleStateError`) |
+
+The thresholds are the class's test-window 95th percentiles and bands from the study. Under `Fallback.AUTO` a tripped
+ridge monitor pauses the symbol's ridge (forecasts and the V3 span go to F1, `reason` says so); the ridge is still
+computed while paused, so the monitor keeps scoring it, and the pause lifts when a state newer than the one live at the
+trip scores at or under the threshold (never on no scored rows). `apply` puts a report's pauses into the engine and
+`save` keeps them next to the state (`monitor.json`). A book flag is a prompt to check the feed and the clock first.
+`ForecastLog` keeps one parquet file a month per kind; a row issued again for the same key replaces the earlier one.
 
 ## Performance
 
-A refit of F1, F2 and F3 over the 25 FXPIG symbols takes about 16 s. A live `forecast` for 25 symbols takes about 70 ms
-with F1 only and about 1.8 s with the default ridge config, above the spec's 100 ms gate; the live path's step brings
-the ridge inputs of the latest bar to that budget.
+On the 25 FXPIG symbols: a refit with the default forecasters takes about 1.5 s at an α-tuning anchor (2.5 s with V3
+books; a cold start mid-cycle also refits the cycle's first anchor). A live `forecast` with F2 at 1h and 4h takes about
+86 ms and a live `target` for V3 books about 86 ms (the spec's gate: 100 ms). A 16-month walk-forward with V3 books
+takes about a minute. Each hour's clock fields are computed once per process (`clock.py`), and a live decision adds the
+weekend gap only to the rows it reads.
 
 ## Tests
 
@@ -175,7 +248,10 @@ the ridge inputs of the latest bar to that budget.
 `D:/data_dump/fixtures/volatility`) and skip when they are absent; the fixtures are not in the repository. The ridge
 parity test runs the first four anchors by default and every anchor with `OKMICH_VOL_FULL_PARITY=1`. Everything else
 runs on seeded synthetic data everywhere, CI included: causality, live equals walk-forward, the time and state
-contracts, the calendar rules and the fallback, and two regression snapshots: `snapshots/f1_synthetic.json` (17 KB,
-F1's walk-forward in both next-bar modes with closures) and `snapshots/ridge_synthetic.json` (8 KB, F2 and F3 across
-two α retunes and three reuses). After an intended change to the numbers, regenerate them with
+contracts, the calendar rules and the fallback, the books' decisions, live `target` equal to walk-forward (daily,
+weekly and band books), the monitors with a pause and its clear, the forecast log, the hour clock and the causal span
+rule, and three regression snapshots: `snapshots/f1_synthetic.json` (17 KB, F1's walk-forward in both next-bar modes
+with closures), `snapshots/ridge_synthetic.json` (8 KB, F2 and F3 across two α retunes and three reuses) and
+`snapshots/books_synthetic.json` (V3 and weekly V1 on the schedule with closures). After an intended change to the
+numbers, regenerate them with
 `OKMICH_VOL_REGENERATE=1 pytest ml/tests/volatility/test_regression_snapshot*.py` and review the JSON diff.

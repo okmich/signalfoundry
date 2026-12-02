@@ -20,8 +20,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from okmich_quant_core.market_session import (DAY_SHIFT, NEW_YORK, in_weekend, is_roll_hour, new_york_dst,
-                                              new_york_hour, to_utc, trading_day, weekend_offset_hint)
+from okmich_quant_core.market_session import (DAY_SHIFT, NEW_YORK, ROLL_HOUR, in_weekend, is_roll_hour, to_utc,
+                                              trading_day, weekend_offset_hint)
+from okmich_quant_ml.volatility.clock import ClockFields, clock_fields_of
 from okmich_quant_ml.volatility.errors import ClockError, PanelError
 from okmich_quant_ml.volatility.instruments import AssetClass, Instrument
 
@@ -117,11 +118,15 @@ def hourly_measures(five: pd.DataFrame) -> pd.DataFrame:
 
 def clock_arrays(index: pd.DatetimeIndex) -> dict[str, np.ndarray]:
     """ny_hour, dst, day (trading-day date), weekday, gap_hours and week_open for a sorted UTC index of kept bars."""
-    day = trading_day(index)
-    gap = np.full(len(index), np.nan)
-    gap[1:] = np.diff(index.as_unit("ns").asi8) / 3.6e12
-    return {"ny_hour": new_york_hour(index), "dst": new_york_dst(index), "day": day.to_numpy(),
-            "weekday": day.dayofweek.to_numpy(), "gap_hours": gap, "week_open": np.nan_to_num(gap, nan=1e9) > 24.0}
+    return clock_arrays_of(clock_fields_of(index), index.as_unit("ns").asi8)
+
+
+def clock_arrays_of(f: ClockFields, stamps: np.ndarray) -> dict[str, np.ndarray]:
+    """``clock_arrays`` from the clock fields of sorted UTC-nanosecond bar opens."""
+    gap = np.full(len(stamps), np.nan)
+    gap[1:] = np.diff(stamps) / 3.6e12
+    return {"ny_hour": f.ny_hour, "dst": f.dst, "day": f.day, "weekday": f.weekday, "gap_hours": gap,
+            "week_open": np.nan_to_num(gap, nan=1e9) > 24.0}
 
 
 def clock_fields(index: pd.DatetimeIndex) -> pd.DataFrame:
@@ -131,14 +136,19 @@ def clock_fields(index: pd.DatetimeIndex) -> pd.DataFrame:
 
 def kept_mask(index: pd.DatetimeIndex, instrument: Instrument) -> np.ndarray:
     """The calendar part of the kept-hour rule: not the roll hour (non-crypto), not a masked slot, not a closed day."""
-    keep = np.ones(len(index), dtype=bool)
+    return kept_of(clock_fields_of(index), instrument)
+
+
+def kept_of(f: ClockFields, instrument: Instrument) -> np.ndarray:
+    """``kept_mask`` from the hours' clock fields."""
+    keep = np.ones(len(f.ny_hour), dtype=bool)
     if not instrument.is_crypto:
-        keep &= ~is_roll_hour(index)
+        keep &= f.ny_hour != ROLL_HOUR
     if instrument.masked_slots:
-        dst, ny_hour = new_york_dst(index), new_york_hour(index)
-        keep &= ~np.array([(bool(d), int(h)) in instrument.masked_slots for d, h in zip(dst, ny_hour)])
+        slots = np.array([int(d) * 24 + int(h) for d, h in instrument.masked_slots], dtype=np.int64)
+        keep &= ~np.isin(f.dst.astype(np.int64) * 24 + f.ny_hour, slots)
     if instrument.closed_days:
-        keep &= ~trading_day(index).isin(pd.DatetimeIndex(sorted(instrument.closed_days)))
+        keep &= ~pd.DatetimeIndex(f.day).isin(pd.DatetimeIndex(sorted(instrument.closed_days)))
     return keep
 
 

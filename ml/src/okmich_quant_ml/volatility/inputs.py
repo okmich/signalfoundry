@@ -23,9 +23,9 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from okmich_quant_core.market_session import (Centre, SessionBucket, cash_open_fraction, new_york_hour,
-                                              trading_day)
+from okmich_quant_core.market_session import Centre, SessionBucket
 from okmich_quant_ml.volatility.calendar import HolidayCentre, HolidayDates, ReleaseCalendar
+from okmich_quant_ml.volatility.clock import HOUR_CLOCK
 from okmich_quant_ml.volatility.forecasters import (CAL_SHARE, HAR_COLUMNS, MIN_TRAIN_WEEKS, RIDGE_HORIZONS, SymbolFit,
                                                     forward_sum, har_features, trailing_mean)
 from okmich_quant_ml.volatility.instruments import AssetClass, Instrument
@@ -105,9 +105,8 @@ class _Clock:
     @classmethod
     def of(cls, opens: np.ndarray) -> "_Clock":
         stamps = np.unique(opens[opens != NO_BAR])
-        idx = _utc(stamps)
-        return cls(stamps, new_york_hour(idx), trading_day(idx).to_numpy(),
-                   {c: cash_open_fraction(idx, c) for c in CENTRES})
+        f = HOUR_CLOCK.fields(stamps)
+        return cls(stamps, f.ny_hour, f.day, {c: f.open_share[c] for c in CENTRES})
 
     def at(self, opens: np.ndarray) -> np.ndarray:
         """Positions of ``opens`` (all present) in ``stamps``."""
@@ -142,7 +141,7 @@ def session_calendar(nxt: np.ndarray, holidays: HolidayDates, clock: _Clock | No
     days = np.full(n, np.datetime64("NaT"), dtype="datetime64[ns]")
     days[ok1] = clock.day[p1]
     weekday = np.full(n, np.nan)
-    weekday[ok1] = pd.DatetimeIndex(days[ok1]).dayofweek
+    weekday[ok1] = (days[ok1].astype("datetime64[D]").astype(np.int64) + 3) % 7    # 1970-01-01 was a Thursday
     for d in range(1, 7):
         out[ok1, col] = (weekday[ok1] == d).astype(float)
         col += 1
@@ -151,20 +150,41 @@ def session_calendar(nxt: np.ndarray, holidays: HolidayDates, clock: _Clock | No
     return out
 
 
+def _run_means(v: np.ndarray, k_in: np.ndarray, last_row: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per row, the mean of its run so far (NaN on a NaN row), and per run, the mean of its non-NaN values; a run is a
+    stretch of consecutive rows (``k_in``: each row's position in its run, ``last_row``: each run's last row). The sums
+    are Kahan-compensated in row order, as pandas' grouped cumsum and mean compute them, so the results are the same to
+    the bit."""
+    valid = np.isfinite(v)
+    x = np.where(valid, v, 0.0)
+    acc, comp, count = x.copy(), np.zeros(len(v)), valid.astype(np.int64)
+    for k in range(1, int(k_in.max()) + 1):             # runs are session cells: a few rows each
+        r = np.flatnonzero(k_in == k)
+        y = x[r] - comp[r - 1]
+        t = acc[r - 1] + y
+        comp[r] = np.where(valid[r], (t - acc[r - 1]) - y, comp[r - 1])
+        acc[r] = np.where(valid[r], t, acc[r - 1])
+        count[r] = count[r - 1] + valid[r]
+    so_far = np.where(valid, acc / (k_in + 1), np.nan)
+    n_last = count[last_row]
+    return so_far, np.where(n_last > 0, acc[last_row] / np.maximum(n_last, 1), np.nan)
+
+
 def session_state(ny_hour: np.ndarray, day: np.ndarray, values: np.ndarray, nxt_first: np.ndarray,
                   floor: float, clock: _Clock | None = None) -> np.ndarray:
     """(n, 3): ln mean of ``values`` over the current session so far, the previous session and the same session the
     trading day before the next bar's, each floored. "Previous" is relative to the next bar: the session holding t when
     the next bar starts a new one, else the one before it. Every mean reads rows <= t only."""
     n = len(values)
+    if not n:
+        return np.zeros((0, 3))
     day_num = _day_number(day)
     key = day_num * 4 + _bucket_code(ny_hour)          # (trading day, bucket), increasing through time
-    instance = np.r_[0, np.cumsum(key[1:] != key[:-1])] if n else np.zeros(0, dtype=np.int64)
-    v = pd.Series(np.asarray(values, dtype=np.float64))
-    so_far = (v.groupby(instance).cumsum() / v.groupby(instance).cumcount().add(1)).to_numpy()
-    inst_mean = v.groupby(instance).mean().to_numpy()
-    first_row = np.flatnonzero(np.r_[True, key[1:] != key[:-1]]) if n else np.zeros(0, dtype=np.int64)
-    last_row = np.r_[first_row[1:] - 1, n - 1] if n else first_row
+    starts = np.r_[True, key[1:] != key[:-1]]
+    instance = np.cumsum(starts) - 1
+    first_row = np.flatnonzero(starts)
+    last_row = np.r_[first_row[1:] - 1, n - 1]
+    so_far, inst_mean = _run_means(np.asarray(values, dtype=np.float64), np.arange(n) - first_row[instance], last_row)
     inst_key = key[first_row]
     ok = nxt_first != NO_BAR
     clock = clock or _Clock.of(nxt_first)
@@ -180,14 +200,14 @@ def session_state(ny_hour: np.ndarray, day: np.ndarray, values: np.ndarray, nxt_
     prev[before] = inst_mean[instance[before] - 1]
     prev[ok & ~same] = so_far[ok & ~same]
     # the same session the trading day before the next bar's: rows <= t only (a cell is a contiguous run of rows)
-    new_day = np.r_[True, day_num[1:] != day_num[:-1]] if n else np.zeros(0, dtype=bool)
+    new_day = np.r_[True, day_num[1:] != day_num[:-1]]
     day_id = np.cumsum(new_day) - 1
     prev_distinct = np.where(day_id > 0, day_num[new_day][np.maximum(day_id - 1, 0)], -1)
     target_day = np.where(nxt_day > day_num, day_num, prev_distinct)
     target_key = target_day * 4 + nxt_code
     c = np.minimum(np.searchsorted(inst_key, target_key), max(len(inst_key) - 1, 0))
     rows = np.arange(n)
-    found = ok & (target_day >= 0) & (inst_key[c] == target_key) & (first_row[c] <= rows) if n else ok
+    found = ok & (target_day >= 0) & (inst_key[c] == target_key) & (first_row[c] <= rows)
     yesterday = np.full(n, np.nan)
     yesterday[found] = so_far[np.minimum(rows[found], last_row[c[found]])]
     return np.log(np.maximum(np.c_[so_far, prev, yesterday], floor))
@@ -287,12 +307,12 @@ def cross_asset_factor(own: str, star_by: Mapping[str, pd.Series], index: pd.Dat
 
 def b3_matrix(work: pd.DataFrame, s: np.ndarray, floor_star: float, instrument: Instrument, nxt: np.ndarray,
               holidays: HolidayDates, releases: ReleaseCalendar, cross_now: np.ndarray,
-              cross_day: np.ndarray) -> np.ndarray:
+              cross_day: np.ndarray, har: np.ndarray | None = None) -> np.ndarray:
     """(n, 42) B3 inputs (``B3_COLUMNS``) for every row of ``work`` (contiguous panel rows with ``B3_INPUTS``); ``s`` is
     each row's expected RV, ``nxt`` the next bars' opens (n, >= bars_per_day). Rows need a week of history before them
-    for the HAR inputs."""
+    for the HAR inputs. ``har``: ``har_features`` of these rows, when already made."""
     rv_star = work["rv"].to_numpy(dtype=np.float64) / s
-    har = har_features(rv_star, instrument, floor_star)
+    har = har_features(rv_star, instrument, floor_star) if har is None else har
     clock = _Clock.of(nxt[:, :4])
     cal = session_calendar(nxt, holidays, clock)
     state = session_state(work["ny_hour"].to_numpy(), work["day"].to_numpy(), rv_star, nxt[:, 0], floor_star, clock)
