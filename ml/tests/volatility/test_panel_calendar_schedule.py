@@ -19,8 +19,16 @@ def test_hourly_panel_equals_the_study_builder(symbol):
     five = pd.read_parquet(FIXTURES / "five_min" / f"{symbol}.parquet")
     expected = pd.read_parquet(FIXTURES / "five_min" / f"{symbol}_hourly.parquet")
     got = hourly_panel(five, FXPIG_INSTRUMENTS[symbol])
-    assert list(got.columns) == list(expected.columns)
-    pd.testing.assert_frame_equal(got, expected, check_dtype=False, rtol=1e-12, atol=0)
+    assert list(got.columns) == list(expected.columns) + ["gap"]
+    pd.testing.assert_frame_equal(got[expected.columns], expected, check_dtype=False, rtol=1e-12, atol=0)
+    # gap: the move from the previous kept close to where the hour's first 5-minute return starts
+    stamps = five.index.asi8
+    contiguous = np.r_[False, np.diff(stamps) == pd.Timedelta(minutes=5).value]
+    start = pd.Series(np.where(contiguous, np.r_[np.nan, five["close"].to_numpy()[:-1]], five["open"].to_numpy()),
+                      index=five.index).groupby(five.index.floor("h")).first()
+    want = np.log(start.reindex(got.index).to_numpy()[1:] / got["close"].to_numpy()[:-1])
+    np.testing.assert_allclose(got["gap"].to_numpy()[1:], want, rtol=1e-12, atol=1e-15)
+    assert np.isnan(got["gap"].iloc[0]) and (got["gap"].iloc[1:].abs() > 0).any()
 
 
 def test_panel_validation():

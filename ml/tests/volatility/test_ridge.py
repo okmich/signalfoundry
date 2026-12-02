@@ -248,12 +248,13 @@ def trio_config(fallback: Fallback = Fallback.AUTO) -> VolConfig:
 
 @pytest.fixture(scope="module")
 def trio(synthetic_panels):
-    """The three symbols, BTCUSDT from exactly 4 weeks before the grid anchor 2025-03-03: F1 but no F3 window there,
-    an F3 window from the next anchor on."""
+    """The three symbols, BTCUSDT from 2024-12-30: F1 at the grid anchor 2025-03-03 but one week of bars before that
+    anchor's ridge cutoff (2025-01-07; a pool member needs 4), so no F3 there; an F3 from the next anchor on (cutoff
+    2025-02-04, five weeks)."""
     gbp = hourly_panel(synthetic_five_minute("2024-01-01", "2025-07-01", seed=5), FXPIG_INSTRUMENTS["GBPUSD"])
     btc = synthetic_panels["BTCUSDT"]
     return {"EURUSD": synthetic_panels["EURUSD"], "GBPUSD": gbp,
-            "BTCUSDT": btc[btc.index >= FIRST - pd.Timedelta(days=28)]}
+            "BTCUSDT": btc[btc.index >= pd.Timestamp("2024-12-30", tz="UTC")]}
 
 
 def test_raise_fails_only_that_symbol_in_walk_forward(trio, synthetic_calendar):

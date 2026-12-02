@@ -7,10 +7,15 @@ next h kept bars. Forecast: V̂_{t,h} = S_{t,h} · exp(x_t′β) · smear, with 
 training rows.
 
 Ridge (spec §3.4): the same target on the B3 inputs, for all three horizons at once. Training origins end one trading
-day before the anchor; the last 15% are calibration rows and the fit rows end one trading day before them. Inputs and
-targets are standardised on the finite fit rows; a missing input is set to the fit mean (0 after scaling). α comes from
-{0.1, 1, 10, 100, 1000}, per horizon, by QLIKE on the calibration rows after smearing; the smear is per symbol, on that
-symbol's calibration rows. F2 fits one ridge over every pool symbol's rows plus asset-class dummies; F3 one per symbol.
+day before the anchor. One cutoff time splits them for every symbol (``ridge_cutoff``: 85% of the way from the
+training window's start to the anchor, on the hour; an own-ridge symbol outside the pooled fit splits its own history
+the same way): the fit rows are the origins whose target has closed by the cutoff, the calibration rows the origins
+from it on. Everything fitted is fitted on the fit side only: each symbol's
+profile and floor for the ridge (``RidgePrep``, kept in the state and used to forecast), the basket profiles of the
+cross-asset input, and the standardisation of the inputs and targets on the finite fit rows (a missing input is set
+to the fit mean, 0 after scaling). α comes from {0.1, 1, 10, 100, 1000}, per horizon, by QLIKE on the calibration rows
+after smearing; the smear is per symbol, on that symbol's calibration rows. F2 fits one ridge over every pool symbol's
+rows plus asset-class dummies; F3 one per symbol.
 """
 from __future__ import annotations
 
@@ -154,17 +159,55 @@ def fit_symbol(panel: pd.DataFrame, instrument: Instrument, anchor: pd.Timestamp
     return SymbolFit(instrument.name, instrument, profile, floor_raw, floor_star, fits)
 
 
-def deseasonalised(panel: pd.DataFrame, fit: SymbolFit, lo: int, hi: int, instrument: Instrument
-                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """For panel rows [lo, hi): the HAR inputs on RV* (columns ``HAR_COLUMNS``), S_t and RV*. ``lo`` must leave a week
-    of history before the first row that is used."""
-    work = panel.iloc[lo:hi]
-    s = fit.profile.expected(work)
-    rv_star = work["rv"].to_numpy(dtype=np.float64) / s
-    return har_features(rv_star, instrument, fit.floor_star), s, rv_star
-
-
 RIDGE_HORIZONS = (Horizon.H1, Horizon.H4, Horizon.DAY)       # a ridge model always serves all three
+
+
+def ridge_cutoff(anchor: pd.Timestamp, train_months: int, first: pd.Timestamp | None = None) -> pd.Timestamp:
+    """The fit / calibration cutoff of a ridge fitted at ``anchor``: 85% of the way from the training window's start
+    (or ``first``, a later first training bar) to the anchor, on the hour. The pool's models share the one of the full
+    window; an own-ridge symbol outside the pooled fit splits its own history."""
+    start = train_start(anchor, train_months)
+    if first is not None and first > start:
+        start = first
+    return (start + (1 - CAL_SHARE) * (anchor - start)).floor("h")
+
+
+def split_at(index: pd.DatetimeIndex, train: np.ndarray, label_closed: np.ndarray,
+             cutoff: pd.Timestamp) -> tuple[np.ndarray, np.ndarray]:
+    """(fit, calibration) training origins at ``cutoff``: the origins whose target has closed by it
+    (``label_closed``, per row) and those from it on."""
+    return train[label_closed[train]], train[np.asarray(index[train] >= cutoff)]
+
+
+@dataclass(frozen=True)
+class RidgePrep:
+    """A symbol's preprocessing for the ridge, fitted on the bars closed by the ridge cutoff: the seasonal profile and
+    the floor of RV*. The ridge forecasts with it."""
+
+    profile: SeasonalProfile
+    floor_star: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "floor_star", float(self.floor_star))
+
+
+def fit_ridge_prep(panel: pd.DataFrame, instrument: Instrument, anchor: pd.Timestamp, train_months: int,
+                   cutoff: pd.Timestamp) -> RidgePrep | None:
+    """``RidgePrep`` on the training bars closed by ``cutoff``; None with fewer than 4 weeks of them. ``PanelError``
+    when they cannot support a profile (flat prices, too few positive hours)."""
+    idx = panel.index
+    lo = int(idx.searchsorted(train_start(anchor, train_months)))
+    hi = int(idx.searchsorted(cutoff - HOUR, side="right"))
+    week = instrument.bars_per_week
+    if hi - lo < MIN_TRAIN_WEEKS * week:
+        return None
+    rows = panel.iloc[lo:hi]
+    profile = SeasonalProfile.fit(rows)
+    star = rows["rv"].to_numpy(dtype=np.float64) / profile.expected(rows)
+    if (star > 0).sum() < MIN_ROWS_WEEKS * week:
+        raise PanelError(f"{instrument.name}: {(star > 0).sum()} hours with positive RV before the ridge cutoff, a fit "
+                         f"needs {MIN_ROWS_WEEKS * week}")
+    return RidgePrep(profile, float(np.quantile(star[star > 0], FLOOR_Q)))
 
 
 def calibration(pred: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

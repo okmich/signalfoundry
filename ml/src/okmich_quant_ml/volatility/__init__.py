@@ -24,7 +24,7 @@ from okmich_quant_ml.volatility.forecasters import Horizon, RidgeModel, SymbolFi
 from okmich_quant_ml.volatility.inputs import B3_COLUMNS, CLASS_COLUMNS
 from okmich_quant_ml.volatility.instruments import (FXPIG_BASKET, FXPIG_INSTRUMENTS, FXPIG_POOL, AssetClass,
                                                     Instrument, instrument)
-from okmich_quant_ml.volatility.monitors import Action, ForecastLog, Monitor, MonitorReport
+from okmich_quant_ml.volatility.monitors import Action, Monitor, MonitorReport
 from okmich_quant_ml.volatility.panel import hourly_panel, hourly_panels
 from okmich_quant_ml.volatility.profile import SeasonalProfile
 from okmich_quant_ml.volatility.schedule import NextBars, anchors, due_anchor, schedule_grid
@@ -33,7 +33,7 @@ from okmich_quant_ml.volatility.state import VolState, saved_states
 __all__ = [
     "Action", "anchors", "AssetClass", "B3_COLUMNS", "BookConfig", "BookDecision", "BookKind", "Cadence",
     "CalendarCoverageError", "check_coverage", "CLASS_COLUMNS", "ClockError", "coverage_end", "due_anchor",
-    "Fallback", "fit_symbol", "ForecasterKind", "ForecastLog", "FXPIG_BASKET", "FXPIG_INSTRUMENTS", "FXPIG_POOL",
+    "Fallback", "fit_symbol", "ForecasterKind", "FXPIG_BASKET", "FXPIG_INSTRUMENTS", "FXPIG_POOL",
     "HolidayCentre", "HolidayDates", "Horizon", "hourly_panel", "hourly_panels", "Instrument", "instrument",
     "load_calendar", "MAJOR_EVENTS", "MarketCalendar", "Monitor", "MonitorReport", "MONTHLY_EVENTS", "NextBars",
     "PanelError", "PoolError", "ReleaseCalendar", "ReleaseEvent", "RidgeModel", "saved_states", "schedule_grid",

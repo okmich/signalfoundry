@@ -13,7 +13,12 @@ Two checks catch stamps whose timezone is wrong and raise ``ClockError``, naming
 
 Output, per kept hour (UTC): OHLC, median spread (NaN without spread), rv = Σr², the semivariances, bipower
 variation, realised quarticity, Parkinson, Garman-Klass, n_sub, and the clock fields ny_hour, dst, day, weekday,
-gap_hours, week_open and ret.
+gap_hours, week_open, ret and gap.
+
+``ret`` is the log return from the previous kept close; ``gap`` is the part of it that ``rv`` does not cover: the move
+from the previous kept close to where the hour's realised variance starts (the previous 5-minute close when that bar
+is contiguous, else the hour's open). It is 0 inside a continuous session and the close-to-reopen jump after a
+closure, a dropped hour or the weekend, so ``rv + gap²`` counts every move once.
 """
 from __future__ import annotations
 
@@ -56,8 +61,9 @@ def apply_drops(five: pd.DataFrame, drops: pd.DataFrame | None) -> pd.DataFrame:
 
 def five_minute_bars(bars: pd.DataFrame, name: str) -> pd.DataFrame:
     """The bars on the 5-minute grid: 5-minute bars as they are, finer bars (a divisor of 5 minutes) aggregated
-    (open first, high max, low min, close last, spread median). Coarser bars raise ``PanelError``: an hour's realised
-    variance needs returns inside the hour."""
+    (open first, high max, low min, close last, spread median) into the buckets that hold at least 5/6 of their source
+    bars (all five of 1-minute bars, 9 of 10 30-second bars); a sparser bucket is a missing 5-minute bar. Coarser bars
+    raise ``PanelError``: an hour's realised variance needs returns inside the hour."""
     if len(bars) < 2:
         return bars
     step = int(np.diff(bars.index.asi8).min())
@@ -73,7 +79,10 @@ def five_minute_bars(bars: pd.DataFrame, name: str) -> pd.DataFrame:
     agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
     if SPREAD in bars.columns:
         agg[SPREAD] = "median"
-    return bars.groupby(bars.index.floor("5min")).agg(agg)
+    groups = bars.groupby(bars.index.floor("5min"))
+    out = groups.agg(agg)
+    per_bucket = FIVE_MIN.value // step                     # a bucket counts with 5/6 of its source bars, as an hour
+    return out[groups.size().to_numpy() * 6 >= 5 * per_bucket]   # counts with 10 of its 12 five-minute bars
 
 
 def five_minute_returns(five: pd.DataFrame) -> np.ndarray:
@@ -92,17 +101,19 @@ def hourly_measures(five: pd.DataFrame) -> pd.DataFrame:
     contiguous = np.r_[False, np.diff(five.index.asi8) == FIVE_MIN.value]
     abs_r = np.abs(r)
     lag_prod = np.where(same_hour_prev & contiguous, abs_r * np.r_[np.nan, abs_r[:-1]], np.nan)
+    close = five["close"].to_numpy(dtype=np.float64)
+    ref = np.where(contiguous, np.r_[np.nan, close[:-1]], five["open"].to_numpy(dtype=np.float64))   # where r starts
     spread = five[SPREAD].to_numpy(dtype=np.float64) if SPREAD in five.columns else np.full(len(five), np.nan)
     frame = pd.DataFrame({"open": five["open"].to_numpy(), "high": five["high"].to_numpy(),
                           "low": five["low"].to_numpy(), "close": five["close"].to_numpy(),
                           "spread": spread, "sq": r ** 2,
                           "pos": np.where(r > 0, r ** 2, 0.0), "neg": np.where(r < 0, r ** 2, 0.0),
-                          "quart": r ** 4, "lag_prod": lag_prod}, index=hour)
+                          "quart": r ** 4, "lag_prod": lag_prod, "ref": ref}, index=hour)
     g = frame.groupby(level=0)
     bars = g.agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"),
                  spread=("spread", "median"), rv=("sq", "sum"), rs_pos=("pos", "sum"), rs_neg=("neg", "sum"),
                  quart=("quart", "sum"), lag_sum=("lag_prod", "sum"), n_lag=("lag_prod", "count"),
-                 n_sub=("close", "count"))
+                 n_sub=("close", "count"), ref=("ref", "first"))
     n = bars["n_sub"].to_numpy(dtype=np.float64)
     # Bipower variation: (pi/2) * n * mean(|r_i||r_{i-1}|) over the within-hour contiguous pairs
     n_lag = bars["n_lag"].to_numpy(dtype=np.float64)
@@ -153,7 +164,7 @@ def kept_of(f: ClockFields, instrument: Instrument) -> np.ndarray:
 
 
 def with_clock(bars: pd.DataFrame, instrument: Instrument) -> pd.DataFrame:
-    """Drop the roll hour, masked slots, closed days and thin hours, then add the clock fields and ret."""
+    """Drop the roll hour, masked slots, closed days and thin hours, then add the clock fields, ret and gap."""
     keep = kept_mask(bars.index, instrument) & (bars["n_sub"].to_numpy() >= MIN_SUB)
     if not keep.any():
         raise PanelError(f"{instrument.name}: no hour has {MIN_SUB} valid 5-minute bars outside the dropped slots")
@@ -163,7 +174,9 @@ def with_clock(bars: pd.DataFrame, instrument: Instrument) -> pd.DataFrame:
         out[col] = clock[col].to_numpy()
     lc = np.log(out["close"].to_numpy(dtype=np.float64))
     out["ret"] = np.r_[np.nan, np.diff(lc)]
-    return out
+    close = out["close"].to_numpy(dtype=np.float64)
+    out["gap"] = np.r_[np.nan, np.log(out["ref"].to_numpy(dtype=np.float64)[1:] / close[:-1])]   # ret rv leaves out
+    return out.drop(columns=["ref"])
 
 
 DST_NOTE = "a server on New York time moves its UTC offset at each daylight-saving switch"

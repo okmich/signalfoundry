@@ -1,8 +1,10 @@
-"""F2, F3 and the B3 builder against the study (gate 1, PANEL mode), from the local step 0 fixtures.
+"""The B3 builder against the study (gate 1, PANEL mode), from the local step 0 fixtures, and F2 / F3's bounded
+departure from it.
 
-The B3 test compares every input column at four anchors of seven symbols. The forecast test runs the first four
-anchors (an α retune, two reuses and a retune) by default; ``OKMICH_VOL_FULL_PARITY=1`` runs every anchor (about ten
-minutes per forecaster), the run whose result goes in the pull request.
+The B3 test compares every input column at four anchors of seven symbols, given the study's preprocessing. F2 and F3
+split at one cutoff with fit-side preprocessing (final review ruling #9), so their forecasts depart from the study's by
+design; the forecast test bounds that departure. It runs the first four anchors (an α retune, two reuses and a retune)
+by default; ``OKMICH_VOL_FULL_PARITY=1`` runs every anchor (about ten minutes per forecaster).
 """
 from __future__ import annotations
 
@@ -65,10 +67,15 @@ def test_b3_equals_the_study_builder(study):
 @needs_fixtures("forecasts")
 @pytest.mark.parametrize("kind, column", [(ForecasterKind.RIDGE_OWN, "f3"), (ForecasterKind.RIDGE_POOLED, "f2")],
                          ids=["F3", "F2"])
-def test_ridge_equals_the_study(study, kind, column):
+def test_ridge_departs_from_the_study_only_by_its_split(study, kind, column):
+    """F2 and F3 split at one cutoff with fit-side preprocessing (final review ruling #9), so they no longer equal the
+    study's forecasts, whose per-symbol split let later information into the fit side. The B3 inputs still equal the
+    study's (above); the forecasts must stay close and as accurate: median row movement under 6% and QLIKE against the
+    realised value within 5% of the study's at every horizon (measured: 3.2-3.6% and 0.97-1.03 on the first four
+    anchors)."""
     manifest, panels, calendar = study
     pool = tuple(manifest["pool"])
-    config = VolConfig(symbols=pool, pool=pool, basket=tuple(manifest["basket"]),
+    config = VolConfig(symbols=pool, pool=pool, basket=tuple(manifest["basket"]), book=None,
                        forecaster={s: {h: kind for h in Horizon} for s in pool})
     end = None
     if not os.environ.get("OKMICH_VOL_FULL_PARITY"):
@@ -76,12 +83,19 @@ def test_ridge_equals_the_study(study, kind, column):
     wf = VolEngine(config).walk_forward(panels, START, end, next_bars=NextBars.PANEL, calendar=calendar)
     frame = wf.forecasts.frame
     assert not wf.forecasts.failed and (frame["model"] == str(kind)).all()
-    worst = 0.0
+    moved, loss = [], {}
     for s in pool:
         for hz in ("h1", "h4", "day"):
             ref = pd.read_parquet(FIXTURES / "forecasts" / f"{s}_{hz}.parquet")
             got = frame[(frame["symbol"] == s) & (frame["horizon"] == hz)].set_index("bar")["variance"]
-            ref = ref[np.isfinite(ref["v"]) & ref[column].notna()].reindex(got.index).dropna(subset=[column])
+            ref = ref[np.isfinite(ref["v"]) & (ref["v"] > 0) & ref[column].notna()].reindex(got.index)
+            ref = ref.dropna(subset=[column, "v"])
             assert len(ref) > 0.9 * len(got), (s, hz)
-            worst = max(worst, float(np.abs(got.reindex(ref.index) / ref[column] - 1).max()))
-    assert worst <= 1e-9, worst
+            g, v, f = got.reindex(ref.index).to_numpy(), ref["v"].to_numpy(), ref[column].to_numpy()
+            moved.append(np.abs(g / f - 1))
+            ours, theirs = loss.setdefault(hz, [0.0, 0.0]), (v / f - np.log(v / f) - 1).sum()
+            ours[0] += (v / g - np.log(v / g) - 1).sum()
+            ours[1] += theirs
+    assert np.median(np.concatenate(moved)) < 0.06
+    for hz, (ours, theirs) in loss.items():
+        assert 0.95 < ours / theirs < 1.05, (hz, ours / theirs)

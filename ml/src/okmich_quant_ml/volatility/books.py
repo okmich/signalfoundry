@@ -8,13 +8,19 @@ target.
   model for V2, the pooled ridge's for V3); trade to the target only when |ln(target / held)| exceeds the band. A check
   whose next bar opens in the reopen hours (18:00, 19:00 New York) is skipped on indices and FX.
 
-The books read their own span models, trained as the study did: on the panel with the weekend gap² added to the
-week-open bar's RV (a held position carries the weekend), at every hourly origin of the training window whose span ends
-before the anchor. F1's span model is OLS on B1 with an in-sample smear; the pooled ridge's is the standardised ridge on
-B3 (plus the week's release counts for the weekly span), α chosen by QLIKE after smearing on the last 15% of origins,
-then fitted on every origin with a per-symbol in-sample smear.
+The book's variance per bar at unit weight is rv + gap²: ``gap`` is the part of the bar's return that ``rv`` does not
+cover (the jump from the previous close to a reopen; 0 inside a continuous session), so every move a held position
+carries is counted once. That one variance trains the span models, measures σ*² and scores the weekly yardstick.
 
-Costs (backtests): |Δw| × half the next bar's spread × point / close; building the first position is free. A panel
+The books read their own span models: trained on that variance at every hourly origin of the training window whose
+span has closed by the anchor. F1's span model is OLS on B1 with an in-sample smear; the pooled ridge's is the
+standardised ridge on B3 (plus the week's release counts for the weekly span), α chosen by QLIKE after smearing on the
+calibration origins after one cutoff time shared by the pool, then fitted on every origin with a per-symbol in-sample
+smear.
+
+Execution (backtests): a weight set at a decision bar's close fills where the next bar's realised variance starts (at
+the reopen after a closure); the weight held before the fill earns the gap, the new weight the rest of the bar
+(``simulate``). Cost: |Δw| × half the fill bar's spread × point / close; building the first position is free. A panel
 without a usable spread needs a fixed spread from the caller; otherwise the cost is NaN, never a silent 0.
 """
 from __future__ import annotations
@@ -30,13 +36,13 @@ import pandas as pd
 from okmich_quant_core.market_session import NEW_YORK
 from okmich_quant_ml.volatility.calendar import HolidayDates, ReleaseCalendar
 from okmich_quant_ml.volatility.errors import PanelError
-from okmich_quant_ml.volatility.forecasters import (CAL_SHARE, MIN_TRAIN_WEEKS, HarFit, Horizon, RidgeModel, fit_ridge,
-                                                    forward_sum, har_features, ols_smear, predict_linear, with_smear)
+from okmich_quant_ml.volatility.forecasters import (MIN_TRAIN_WEEKS, HarFit, Horizon, RidgeModel, fit_ridge, forward_sum,
+                                                    har_features, ols_smear, predict_linear, split_at, with_smear)
 from okmich_quant_ml.volatility.inputs import (B3_COLUMNS, CLASS_COLUMNS, HOUR_NS, CrossFactor, b3_matrix,
                                                class_dummies, next_rows)
 from okmich_quant_ml.volatility.instruments import AssetClass, Instrument
 from okmich_quant_ml.volatility.profile import SeasonalProfile
-from okmich_quant_ml.volatility.schedule import HOUR, train_start
+from okmich_quant_ml.volatility.schedule import HOUR, schedule_grid, train_start
 
 W_CAP = 3.0
 BAND = 0.20
@@ -123,24 +129,13 @@ def span_cadence(book: BookConfig) -> Cadence:
 
 # -- panel and spans ------------------------------------------------------------------------------------------------
 def with_gap(panel: pd.DataFrame) -> pd.DataFrame:
-    """The panel with the weekend gap² (ln open / previous kept close) added to RV on week-open bars (a new frame; the
-    panel is left as it is)."""
-    close = panel["close"].to_numpy(dtype=np.float64)
-    week_open = panel["week_open"].to_numpy(dtype=bool).copy()
-    week_open[:1] = False                                   # no previous close: no gap
-    gap = np.zeros(len(panel))
-    gap[week_open] = np.log(panel["open"].to_numpy(dtype=np.float64)[week_open] / close[np.flatnonzero(week_open) - 1])
+    """The panel with ``rv`` replaced by the book's variance per bar at unit weight, rv + gap²: every move of the
+    return counted once (``gap`` is the part ``rv`` does not cover, 0 inside a continuous session; see
+    ``hourly_panel``). A new frame; the panel is left as it is."""
     out = panel.copy(deep=False)
-    out["rv"] = panel["rv"].to_numpy(dtype=np.float64) + np.nan_to_num(gap, nan=0.0) ** 2
+    out["rv"] = (panel["rv"].to_numpy(dtype=np.float64)
+                 + np.nan_to_num(panel["gap"].to_numpy(dtype=np.float64), nan=0.0) ** 2)
     return out
-
-
-def span_end(index: pd.DatetimeIndex, instrument: Instrument, cadence: Cadence) -> np.ndarray:
-    """Position of the last row inside each origin's span: the next trading day's kept bars, or the bars opening in
-    (t, t + 7 days]."""
-    if cadence is Cadence.WEEKLY:
-        return index.searchsorted(index + WEEK, side="right") - 1
-    return np.arange(len(index)) + instrument.bars_per_day
 
 
 def span_sum(values: np.ndarray, index: pd.DatetimeIndex, instrument: Instrument, cadence: Cadence,
@@ -151,10 +146,11 @@ def span_sum(values: np.ndarray, index: pd.DatetimeIndex, instrument: Instrument
     values = np.asarray(values, dtype=np.float64)
     if cadence is Cadence.DAILY:
         return forward_sum(pd.Series(values), instrument.bars_per_day).to_numpy()
-    csum = np.r_[0.0, np.cumsum(values)]
-    end = index.searchsorted(index + WEEK, side="right")
-    out = csum[end] - csum[np.arange(len(index)) + 1]
-    out[(index + WEEK) > (index[-1] if known_until is None else known_until)] = np.nan
+    bad = ~np.isfinite(values)                              # a bad value spoils only the spans that hold it
+    csum, nbad = np.r_[0.0, np.cumsum(np.where(bad, 0.0, values))], np.r_[0, np.cumsum(bad)]
+    end, own = index.searchsorted(index + WEEK, side="right"), np.arange(len(index)) + 1
+    out = csum[end] - csum[own]
+    out[(nbad[end] - nbad[own] > 0) | ((index + WEEK) > (index[-1] if known_until is None else known_until))] = np.nan
     return out
 
 
@@ -203,23 +199,25 @@ class SpanWindow:
     anchor: pd.Timestamp
 
 
-def span_window(gap_panel: pd.DataFrame, instrument: Instrument, anchor: pd.Timestamp,
-                train_months: int) -> SpanWindow | None:
+def span_window(gap_panel: pd.DataFrame, instrument: Instrument, anchor: pd.Timestamp, train_months: int,
+                fit_until: pd.Timestamp | None = None) -> SpanWindow | None:
     """The bars closed by ``anchor`` in the ``train_months`` before it (plus a week of history), with the gap profile
-    and floor; None with 4 weeks of training bars or fewer."""
+    and floor fitted on the training bars closed by ``fit_until`` (default: all of them; the ridge cutoff for α's fit
+    side); None with 4 weeks of training bars, or of bars to fit on, or fewer."""
     idx = gap_panel.index
     pos_a = int(idx.searchsorted(anchor - HOUR, side="right"))
     train_lo = int(idx.searchsorted(train_start(anchor, train_months)))
+    pos_f = pos_a if fit_until is None else min(pos_a, int(idx.searchsorted(fit_until - HOUR, side="right")))
     week = instrument.bars_per_week
-    if pos_a - train_lo <= MIN_TRAIN_WEEKS * week:
+    if pos_a - train_lo <= MIN_TRAIN_WEEKS * week or pos_f - train_lo <= MIN_TRAIN_WEEKS * week:
         return None
-    profile = SeasonalProfile.fit(gap_panel.iloc[train_lo:pos_a])
+    profile = SeasonalProfile.fit(gap_panel.iloc[train_lo:pos_f])
     w0 = max(0, train_lo - week)
     work = gap_panel.iloc[w0:pos_a]
     s = profile.expected(work)
     rv_star = work["rv"].to_numpy(dtype=np.float64) / s
     lo = train_lo - w0
-    fit_star = rv_star[lo:]
+    fit_star = rv_star[lo:pos_f - w0]
     if (fit_star > 0).sum() < 2:
         raise PanelError(f"{instrument.name}: no positive gap RV in the training window")
     return SpanWindow(instrument.name, instrument, work, lo, s, float(np.quantile(fit_star[fit_star > 0], FLOOR_Q)),
@@ -261,9 +259,9 @@ class SpanRidgeRows:
 
 
 def span_ridge_rows(window: SpanWindow, cadence: Cadence, holidays: HolidayDates, releases: ReleaseCalendar,
-                    cross: CrossFactor) -> SpanRidgeRows:
-    """B3 (plus the week's release counts for the weekly span) on the gap panel, the span target, and the 85/15 time
-    split of the training origins (fit targets end before the calibration part starts)."""
+                    cross: CrossFactor, cutoff: pd.Timestamp | None = None) -> SpanRidgeRows:
+    """B3 (plus the week's release counts for the weekly span) on the gap panel, the span target, and, at ``cutoff``
+    (the ridge cutoff, for α), the fit origins (span closed by it) and the calibration origins (from it on)."""
     work, inst = window.work, window.instrument
     now, day_mean = cross.at(work.index)
     x = b3_matrix(work, window.s, window.floor_star, inst, next_rows(work.index, inst.bars_per_day), holidays,
@@ -273,40 +271,47 @@ def span_ridge_rows(window: SpanWindow, cadence: Cadence, holidays: HolidayDates
     y, train = span_targets(window, cadence)
     if len(train) < 2:
         raise PanelError(f"{inst.name}: no {cadence} span closed by {window.anchor} in the training window")
-    fit, cal = calibration_split(train, span_end(work.index, inst, cadence))
+    if cutoff is None:
+        fit, cal = train[:0], train[:0]
+    else:
+        fit, cal = split_at(work.index, train, span_closed(work.index, inst, cadence, cutoff), cutoff)
     return SpanRidgeRows(inst.name, inst, x, y[:, None], train, fit, cal)
-
-
-def calibration_split(train: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The 85/15 time split of the training origins, by count (the origins may have holes): the fit origins whose span
-    ends before the calibration part starts, and the calibration origins. ``end``: each row's last span row."""
-    cut = train[int((1 - CAL_SHARE) * len(train))]
-    return train[(train < cut) & (end[train] < cut)], train[train >= cut]
 
 
 def span_columns(cadence: Cadence) -> tuple[str, ...]:
     return B3_COLUMNS + (WEEK_EVENT_COLUMNS if cadence is Cadence.WEEKLY else ()) + CLASS_COLUMNS
 
 
-def fit_span_ridge(rows_by: Mapping[str, SpanRidgeRows], cadence: Cadence, alpha: float | None) -> RidgeModel:
-    """The pooled span ridge: α by QLIKE after smearing on the pooled calibration rows (when ``alpha`` is None), then a
-    fit on every training origin with each symbol's in-sample smear."""
+def _stacked(rows_by: Mapping[str, SpanRidgeRows]) -> tuple[list[str], np.ndarray, np.ndarray, dict[str, int]]:
     members = list(rows_by)
     x = np.vstack([np.c_[rows_by[s].x, class_dummies(rows_by[s].instrument, len(rows_by[s].x))] for s in members])
     y = np.vstack([rows_by[s].y for s in members])
-    offsets = dict(zip(members, np.cumsum([0] + [len(rows_by[s].x) for s in members])))
+    return members, x, y, dict(zip(members, np.cumsum([0] + [len(rows_by[s].x) for s in members])))
+
+
+def tune_span_alpha(rows_by: Mapping[str, SpanRidgeRows], cadence: Cadence) -> float:
+    """The pooled span ridge's α: QLIKE after smearing on the pooled calibration origins, the ridge fitted on the fit
+    origins (rows built on the fit-side preprocessing and split at the ridge cutoff, see ``span_ridge_rows``)."""
+    members, x, y, offsets = _stacked(rows_by)
+    fit_rows = np.concatenate([rows_by[s].fit + offsets[s] for s in members])
+    cal_rows = np.concatenate([rows_by[s].cal + offsets[s] for s in members])
+    return float(fit_ridge(x, y, fit_rows, cal_rows, span_columns(cadence)).alpha[0])
+
+
+def fit_span_ridge(rows_by: Mapping[str, SpanRidgeRows], cadence: Cadence, alpha: float) -> RidgeModel:
+    """The pooled span ridge at ``alpha``, fitted on every training origin, with each symbol's in-sample smear; a
+    symbol whose smear is not finite and positive has no usable fit (F1's span model serves it)."""
+    members, x, y, offsets = _stacked(rows_by)
     columns = span_columns(cadence)
-    if alpha is None:
-        fit_rows = np.concatenate([rows_by[s].fit + offsets[s] for s in members])
-        cal_rows = np.concatenate([rows_by[s].cal + offsets[s] for s in members])
-        alpha = float(fit_ridge(x, y, fit_rows, cal_rows, columns).alpha[0])
     train = np.concatenate([rows_by[s].train + offsets[s] for s in members])
     model = fit_ridge(x, y, train, train, columns, {Horizon.H1: alpha})
     smear = {}
     for s in members:
         rows = rows_by[s].train + offsets[s]
         ok = np.isfinite(x[rows]).all(axis=1) & np.isfinite(y[rows, 0])
-        smear[s] = np.array([np.mean(np.exp(y[rows][ok, 0] - model.predict(x[rows][ok])[:, 0]))])
+        value = np.mean(np.exp(y[rows][ok, 0] - model.predict(x[rows][ok])[:, 0])) if ok.any() else np.nan
+        if np.isfinite(value) and value > 0:                # else the member has no usable fit (F1 serves it)
+            smear[s] = np.array([value])
     return with_smear(model, smear)
 
 
@@ -327,25 +332,28 @@ def target_variance(gap_panel: pd.DataFrame, instrument: Instrument, cadence: Ca
 def decision_rows(index: pd.DatetimeIndex, instrument: Instrument, cadence: Cadence,
                   start: pd.Timestamp) -> np.ndarray:
     """Positions of the decision bars from ``start`` on: the 09:00 New York bar of every weekday (every day on crypto),
-    or the first of them in each week."""
-    first = int(index.searchsorted(start))
+    or the first of them in each calendar week (chosen over the whole week, then cut at ``start``: a run that starts
+    midweek has no decision until the next week's first)."""
     ny = index.tz_convert(NEW_YORK)
-    ok = (ny.hour == DECISION_HOUR_NY) & (np.arange(len(index)) >= first)
+    ok = ny.hour == DECISION_HOUR_NY
     if not instrument.is_crypto:
         ok &= ny.dayofweek < 5
     rows = np.flatnonzero(ok)
-    if cadence is Cadence.DAILY:
-        return rows
-    day = ny[rows].tz_localize(None).normalize()
-    week_start = day - pd.to_timedelta(day.dayofweek, unit="D")
-    return rows[~pd.Series(week_start).duplicated().to_numpy()]
+    if cadence is Cadence.WEEKLY:
+        day = ny[rows].tz_localize(None).normalize()
+        week_start = day - pd.to_timedelta(day.dayofweek, unit="D")
+        rows = rows[~pd.Series(week_start).duplicated().to_numpy()]
+    return rows[rows >= int(index.searchsorted(start))]
 
 
-def decisions_per_year(index: pd.DatetimeIndex, instrument: Instrument, cadence: Cadence, start: pd.Timestamp) -> float:
-    """Decision bars in the 12 months before ``start`` (FIXED_ANNUAL's annualisation)."""
+def decisions_per_year(instrument: Instrument, cadence: Cadence, start: pd.Timestamp,
+                       closures: pd.DataFrame | None = None) -> float:
+    """Decision bars on the instrument's trading schedule (less the caller's closures) in the 12 months before
+    ``start``: FIXED_ANNUAL's annualisation, known in advance, whatever the panel holds."""
     lo = start - pd.DateOffset(months=12)
-    rows = decision_rows(index, instrument, cadence, lo)
-    return float(np.sum(index[rows] < start))
+    grid = schedule_grid(instrument, lo - WEEK, start, closures)
+    rows = decision_rows(grid, instrument, cadence, lo)
+    return float(np.sum(grid[rows] < start))
 
 
 def weights(forecast: np.ndarray, target_var: float, cap: float = W_CAP) -> np.ndarray:
@@ -375,34 +383,47 @@ def cost_rate(panel: pd.DataFrame, instrument: Instrument, spread: float | None 
     return 0.5 * pts * instrument.point / panel["close"].to_numpy(dtype=np.float64)
 
 
-def simulate(gap_panel: pd.DataFrame, rows: np.ndarray, w: np.ndarray, rate: np.ndarray) -> pd.DataFrame:
-    """Per bar: the weight held (set at a decision bar's close, held from the next bar), P&L w·ret, variance w²·RV
-    (with the weekend gap), cost and |Δw|; NaN before the first decision. Building the first position is free."""
-    n = len(gap_panel)
+def simulate(panel: pd.DataFrame, rows: np.ndarray, w: np.ndarray, rate: np.ndarray) -> pd.DataFrame:
+    """Per bar of ``panel`` (``hourly_panel``'s, with ``ret``, ``gap`` and ``rv``): the weight held after the bar's
+    fill, P&L, variance, cost and |Δw|; NaN before the first decision.
+
+    A weight set at a decision bar's close fills where the next bar's realised variance starts: in a continuous session
+    at the decision bar's close, after a closure at the reopen. The exposure splits there: the weight held before the
+    fill earns the bar's ``gap`` (previous close to the fill) and the weight after it the rest of the return, so
+    P&L = w_before·gap + w_after·(ret - gap) and variance = w_before²·gap² + w_after²·rv, each move counted once. Cost =
+    |Δw| × ``rate`` of the fill bar; building the first position is free."""
+    n = len(panel)
     w_set = np.full(n, np.nan)
     w_set[rows] = w
-    held = pd.Series(w_set).ffill().shift(1).to_numpy()
+    after = pd.Series(w_set).ffill().shift(1).to_numpy()
+    before = np.r_[np.nan, after[:-1]]
+    before = np.where(np.isnan(before) & np.isfinite(after), 0.0, before)      # flat before the first fill
     dw = np.abs(np.diff(np.r_[w[0], w])) if len(w) else np.zeros(0)
     cost, moved = np.zeros(n), np.zeros(n)
     ex = rows + 1
     keep = ex < n
-    np.add.at(cost, ex[keep], dw[keep] * rate[ex[keep]])
+    np.add.at(cost, ex[keep], np.where(dw[keep] > 0, dw[keep] * rate[ex[keep]], 0.0))
     moved[ex[keep]] = dw[keep]
-    ret = gap_panel["ret"].to_numpy(dtype=np.float64)
-    return pd.DataFrame({"w": held, "pnl": held * ret, "var": held ** 2 * gap_panel["rv"].to_numpy(dtype=np.float64),
-                         "cost": cost, "dw": moved}, index=gap_panel.index)
+    ret = panel["ret"].to_numpy(dtype=np.float64)
+    gap = np.nan_to_num(panel["gap"].to_numpy(dtype=np.float64), nan=0.0)
+    rv = panel["rv"].to_numpy(dtype=np.float64)
+    return pd.DataFrame({"w": after, "pnl": before * gap + after * (ret - gap),
+                         "var": before ** 2 * gap ** 2 + after ** 2 * rv, "cost": cost, "dw": moved}, index=panel.index)
 
 
 def weekly(book: pd.DataFrame, week_rows: np.ndarray, target_week_var: float | np.ndarray) -> pd.DataFrame:
     """Week k = bars in (week_rows[k], week_rows[k + 1]]: realised variance, q = sqrt(variance / target), tracking loss
     (ln q)², P&L, cost, net and turnover. A week whose first bar holds no position yet (before the first decision) is
-    left out. ``target_week_var``: one σ*² for every week, or one per week_rows entry."""
+    left out; a week with a trade at an unknown cost has cost and net NaN. ``target_week_var``: one σ*² for every week,
+    or one per week_rows entry."""
     c = book[["var", "pnl", "cost", "dw"]].fillna(0.0).cumsum()
+    unknown = np.r_[0, np.cumsum(np.isnan(book["cost"].to_numpy(dtype=np.float64)))]   # a trade at an unknown spread
     a, b = week_rows[:-1], week_rows[1:]
     held = np.isfinite(book["w"].to_numpy(dtype=np.float64)[a + 1])
     target = np.broadcast_to(np.asarray(target_week_var, dtype=np.float64), week_rows.shape)[:-1][held]
     a, b = a[held], b[held]
     out = pd.DataFrame({col: c[col].to_numpy()[b] - c[col].to_numpy()[a] for col in c.columns}, index=book.index[a])
+    out.loc[unknown[b + 1] - unknown[a + 1] > 0, "cost"] = np.nan        # the week's cost is unknown, so is its net
     out["q"] = np.sqrt(out["var"] / target)
     with np.errstate(divide="ignore"):
         out["loss"] = np.log(out["q"]) ** 2                    # infinite for a week held flat (q = 0)
