@@ -11,7 +11,7 @@ calendars); ``ReleaseCalendar.from_files`` reads their union of (timestamp_utc, 
 import ``pipeline``, so the event names are kept here; a test in ``pipeline/tests`` checks they are a subset of
 ``news_calendar.EventName``.
 
-Coverage (spec §2.4): before a ridge forecast, the calendar must reach past the next trading day (``coverage_end``, the
+Coverage: before a ridge forecast, the calendar must reach past the next trading day (``coverage_end``, the
 end of the last New York month holding all five monthly releases) and every New York month the inputs read must have
 been fetched. A month is fetched when the ForexFactory file holds a row in it: that source is fetched a month per
 request and every month since 2011 holds rows, while the five monthly releases alone go missing in genuine months (PCE
@@ -185,7 +185,7 @@ class HolidayDates:
 
     @classmethod
     def standard(cls, first_year: int = 2010, last_year: int = 2040) -> "HolidayDates":
-        """The study's calendars from ``holidays``: NYSE (financial), England (GB, ENG) and Japan."""
+        """Holiday calendars from ``holidays``: NYSE (financial), England (GB, ENG) and Japan."""
         import holidays
         years = range(first_year, last_year + 1)
         return cls({HolidayCentre.NYSE: frozenset(holidays.financial_holidays("NYSE", years=years).keys()),

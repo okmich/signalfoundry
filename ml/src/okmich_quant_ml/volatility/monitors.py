@@ -1,4 +1,4 @@
-"""The monitors (spec §3.9).
+"""The monitors.
 
 - **Ridge still earning:** the 13-week QLIKE of the configured ridge (F2, or F3) over F1's at 1h, scored on the
   scheduled 1h outcomes closed by the monitor's time. A week (7 days counted back from that time) counts when at least
@@ -14,11 +14,10 @@
 - **State freshness:** the last refit older than 35 days flags; older than two refit periods raises
   ``StaleStateError``.
 
-The thresholds and bands are measured on the 17 symbols that informed no verdict and, for crypto, on BTC and ETH over
-the test window: the ridge's as the 95th percentile of every 13-week window's ratio pooled per class, the book's as
-the 5th-95th percentiles of the 4-week median q of the daily book (V1). They are the study's method applied to this
-toolkit's own forecasts and books (the one ridge cutoff, the book's variance with every gap); the metal values rest on
-silver alone.
+The thresholds and bands are measured on this toolkit's own forecasts and books over 2025-03-03 to 2026-10-29, on 17
+FXPIG symbols (11 FX, 5 indices, silver) and, for crypto, on BTC and ETH: the ridge's as the 95th percentile of every
+13-week window's ratio pooled per class, the book's as the 5th-95th percentiles of the 4-week median q of the daily
+book (V1). The metal values rest on silver alone.
 
 The monitors read the forecast and decision rows the live system kept and passes in; where it keeps them is its own
 business.

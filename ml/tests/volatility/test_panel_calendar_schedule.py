@@ -1,5 +1,4 @@
-"""Foundations: the hourly panel (parity with the study's builder, validation, drops), the calendar reader and coverage
-rule, and the refit grid."""
+"""Foundations: the hourly panel (validation, drops), the calendar reader and coverage rule, and the refit grid."""
 from __future__ import annotations
 
 import numpy as np
@@ -10,25 +9,7 @@ from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, CalendarCoverageError
                                         ReleaseEvent, anchors, check_coverage, coverage_end, due_anchor,
                                         hourly_panel, load_calendar, schedule_grid)
 
-from .conftest import FIXTURES, NY, needs_fixtures, synthetic_five_minute
-
-
-@needs_fixtures("five_min")
-@pytest.mark.parametrize("symbol", ["EURUSD", "GBPUSD", "US500", "DE30", "XAUUSD", "XAGUSD", "BTCUSDT"])
-def test_hourly_panel_equals_the_study_builder(symbol):
-    five = pd.read_parquet(FIXTURES / "five_min" / f"{symbol}.parquet")
-    expected = pd.read_parquet(FIXTURES / "five_min" / f"{symbol}_hourly.parquet")
-    got = hourly_panel(five, FXPIG_INSTRUMENTS[symbol])
-    assert list(got.columns) == list(expected.columns) + ["gap"]
-    pd.testing.assert_frame_equal(got[expected.columns], expected, check_dtype=False, rtol=1e-12, atol=0)
-    # gap: the move from the previous kept close to where the hour's first 5-minute return starts
-    stamps = five.index.asi8
-    contiguous = np.r_[False, np.diff(stamps) == pd.Timedelta(minutes=5).value]
-    start = pd.Series(np.where(contiguous, np.r_[np.nan, five["close"].to_numpy()[:-1]], five["open"].to_numpy()),
-                      index=five.index).groupby(five.index.floor("h")).first()
-    want = np.log(start.reindex(got.index).to_numpy()[1:] / got["close"].to_numpy()[:-1])
-    np.testing.assert_allclose(got["gap"].to_numpy()[1:], want, rtol=1e-12, atol=1e-15)
-    assert np.isnan(got["gap"].iloc[0]) and (got["gap"].iloc[1:].abs() > 0).any()
+from .conftest import NY, synthetic_five_minute
 
 
 def test_panel_validation():
@@ -82,7 +63,7 @@ def test_coverage_end_is_the_last_month_with_every_monthly_release():
         check_coverage(end, end)
 
 
-def test_anchors_follow_the_study_grid():
+def test_anchors_follow_the_refit_grid():
     marks = anchors(pd.Timestamp("2025-03-03", tz=NY), pd.Timestamp("2025-06-01", tz="UTC"))
     ny = marks.tz_convert(NY)
     assert ny[0] == pd.Timestamp("2025-03-03", tz=NY)

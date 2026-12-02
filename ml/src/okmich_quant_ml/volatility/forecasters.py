@@ -6,7 +6,7 @@ training 0.5% quantile of positive RV*. Target: ln(V_{t,h} / S_{t,h}), floored, 
 next h kept bars. Forecast: V̂_{t,h} = S_{t,h} · exp(x_t′β) · smear, with the Duan smear mean(exp(residual)) on the
 training rows.
 
-Ridge (spec §3.4): the same target on the B3 inputs, for all three horizons at once. Training origins end one trading
+Ridge: the same target on the B3 inputs, for all three horizons at once. Training origins end one trading
 day before the anchor. One cutoff time splits them for every symbol (``ridge_cutoff``: 85% of the way from the
 training window's start to the anchor, on the hour; an own-ridge symbol outside the pooled fit splits its own history
 the same way): the fit rows are the origins whose target has closed by the cutoff, the calibration rows the origins

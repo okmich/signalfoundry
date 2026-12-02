@@ -1,6 +1,5 @@
 """A regression check that runs everywhere, CI included: F1 walk-forward on seeded synthetic panels against stored
-numbers (``snapshots/f1_synthetic.json``, no market data). It catches any change to the maths. The parity tests, which
-need the local step 0 fixtures, are what prove the match to the study.
+numbers (``snapshots/f1_synthetic.json``, no market data). It catches any change to the maths.
 
 Covered: both next-bar modes, caller closures (a full holiday and an early close), every refit's fitted values, the
 aggregate of every forecast and a sample of rows.

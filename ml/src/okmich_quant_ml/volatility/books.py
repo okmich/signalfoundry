@@ -1,4 +1,4 @@
-"""The vol-targeting books (spec §3.6-§3.7): a position sized so that its variance over the coming span stays at a
+"""The vol-targeting books: a position sized so that its variance over the coming span stays at a
 target.
 
 - **V1, daily book:** decide at the close of the 09:00-10:00 New York bar every trading day (``Cadence.WEEKLY``: the

@@ -1,4 +1,4 @@
-"""B3: the 42 inputs of the ridge forecasters (spec §3.3), in the study's column names and order.
+"""B3: the 42 inputs of the ridge forecasters, in a fixed column order (``B3_COLUMNS``).
 
 - B1 (3): the F1 inputs, HAR on RV* = RV / S.
 - Session calendar (22), about the next bar: its New York session bucket, the share of the next bar and the next four
@@ -6,13 +6,13 @@
   holiday flags for its trading day.
 - Session state (3): ln mean RV* so far in the current session, in the previous session and in the same session the
   trading day before the next bar's. A session instance is a run of consecutive bars sharing (trading day, bucket).
-- Extended (14): semivariances, jump share and HARQ (with day means where the study had them), Parkinson*, release
+- Extended (14): semivariances, jump share and HARQ (some with their day means), Parkinson*, release
   counts in the next 1, 4 and day bars, a major release in the next day, and the cross-asset factor (mean ln RV* of the
   factor basket at the same UTC hour, own symbol left out) with its day mean.
 
 Every input at row t uses rows <= t, except facts about the next bars, which are known in advance: their opens, clock,
 holidays and scheduled releases. Which bars are next is the caller's ``nxt`` matrix: the next kept rows of the panel
-(``next_rows``: the study's convention, and the training rows' in both modes) or the trading schedule
+(``next_rows``, also the training rows' convention in both modes) or the trading schedule
 (``ScheduleGrid.next_opens``: live).
 """
 from __future__ import annotations
@@ -340,7 +340,7 @@ class RidgeRows:
 def ridge_rows(panel: pd.DataFrame, prep: RidgePrep, instrument: Instrument, anchor: pd.Timestamp, train_months: int,
                cutoff: pd.Timestamp, star_by: Mapping[str, pd.Series], holidays: HolidayDates,
                releases: ReleaseCalendar, cross: CrossFactor | None = None) -> RidgeRows | None:
-    """The training rows of the bars closed by ``anchor`` in the ``train_months`` before it (spec §3.4), on the
+    """The training rows of the bars closed by ``anchor`` in the ``train_months`` before it, on the
     symbol's fit-side preprocessing ``prep``: origins end one trading day before the anchor for every horizon; the fit
     rows are those whose targets have closed by ``cutoff``, the calibration rows those from it on. Inputs about the next
     bars use the next kept rows, the bars the targets sum. None with 4 weeks of training bars or fewer. ``cross``: the

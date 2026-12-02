@@ -1,5 +1,5 @@
-"""The books (V1-V3) and the monitors on synthetic data (CI): the daily book's rule, live ``target`` = walk-forward
-(gate 3 for the books), the decision rules, validation, the fixed annual target, the state round trip, the monitors with
+"""The books (V1-V3) and the monitors on synthetic data (CI): the daily book's rule, live ``target`` = walk-forward,
+the decision rules, validation, the fixed annual target, the state round trip, the monitors with
 a ridge pause and its clear, and the monitors reading the rows the live system kept."""
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def test_the_band_book_trades_only_outside_the_band_and_never_into_the_reopen(bo
 
 def test_live_target_equals_walk_forward(synthetic_panels, books_wf, tmp_path):
     """Refit when due, save and reload, decide every hour with the weights held so far (from walk-forward's at the
-    start) and bars still forming: the decisions equal walk-forward's (gate 3 for the books)."""
+    start) and bars still forming: the decisions equal walk-forward's."""
     config = books_config()
     ref = books_wf.decisions.set_index(["symbol", "bar"])
     hours = pd.date_range(ANCHOR - pd.Timedelta(days=2), ANCHOR + pd.Timedelta(days=3), freq="h")
@@ -266,7 +266,7 @@ def test_the_monitor_reads_the_rows_the_live_system_kept(synthetic_panels, synth
                        forecasts=forecasts.drop(columns=["state_anchor"]))
 
 
-# -- review fixes: each test fails with its fix reverted ---------------------------------------------------------------
+# -- the weekly yardstick, the monitors' history, pauses, the replay, errors and σ*² carrying ------------------------
 A1, A2, A3 = (pd.Timestamp(d, tz=NY).tz_convert("UTC") for d in ("2025-03-31", "2025-04-28", "2025-05-26"))
 
 

@@ -4,8 +4,8 @@ A non-crypto trading day runs 18:00 → 17:00 New York (``okmich_quant_core.mark
 never kept. ``masked_slots`` are further
 (New York DST flag, New York hour) slots that are not a market for the symbol; they are dropped like the roll hour, and
 the symbol's day and week count only its kept hours.
-The registry ships with the 25 FXPIG symbols the volatility study
-used; callers may pass their own ``Instrument`` objects, so another venue is data, not code.
+The registry ships with 25 FXPIG symbols; callers may pass their own ``Instrument`` objects, so another venue is
+data, not code.
 """
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ def _registry() -> dict[str, Instrument]:
 
 FXPIG_INSTRUMENTS: dict[str, Instrument] = _registry()
 FXPIG_POOL: tuple[str, ...] = tuple(FXPIG_INSTRUMENTS)                 # the 25: the pooled fit
-FXPIG_BASKET: tuple[str, ...] = FXPIG_POOL[:8]                         # the 8 study symbols: the cross-asset factor
+FXPIG_BASKET: tuple[str, ...] = FXPIG_POOL[:8]                         # the cross-asset factor's 8 symbols
 
 
 def instrument(name: str, registry: dict[str, Instrument] | None = None) -> Instrument:

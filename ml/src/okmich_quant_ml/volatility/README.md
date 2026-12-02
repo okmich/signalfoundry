@@ -1,7 +1,7 @@
 # okmich_quant_ml.volatility: volatility forecasting and vol targeting
 
-PROMOTED from the lab's volatility forecast horse race (signalfoundry-lab `research/vol_forecast_horse_race`). The
-design and its decisions are in the lab's promotion spec, `ideation/vol_forecast_horse_race_promotion.md`.
+Volatility forecasts for hourly bars, vol-targeting books that size a position to a target risk, and the monitors
+that watch both, in one engine for research (walk-forward) and live use.
 
 ## What it does
 
@@ -45,32 +45,31 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
   2026-11-20) converts to duplicated, unsorted stamps and passes only with its window in `drops`.
 - **Calendar:** everything known in advance comes from the caller as one `MarketCalendar`: per-symbol venue closures
   (for FXPIG from `ohlc_audit`'s profile), the holiday dates of NYSE, England and Japan (`HolidayDates.standard()`,
-  the study's `holidays` calendars) and the release calendar (`ReleaseCalendar.from_files` on signalfoundry's
+  from the `holidays` package) and the release calendar (`ReleaseCalendar.from_files` on signalfoundry's
   `economic_events.parquet` and `high_impact_news.parquet`). Closures take hours out of the schedule; holidays are
   ridge inputs for symbols that keep trading. F1 needs only the closures. Closures are what is known in advance; an
   unscheduled outage is not one (the profile leaves it out unless asked), so walk-forward sees it as missing bars, as
   live does.
-- **Panels the ridge reads:** a ridge forecast needs the symbol's bars and the latest bars of the factor basket (the 8
-  study symbols); a refit needs the 12 months before the anchor for the configured symbols, the basket and, for F2,
+- **Panels the ridge reads:** a ridge forecast needs the symbol's bars and the latest bars of the factor basket (8 symbols,
+  `FXPIG_BASKET`); a refit needs the 12 months before the anchor for the configured symbols, the basket and, for F2,
   the pool, and a first refit off the α cycle needs 12 months before the cycle's first anchor (see Ridge).
 
-## Build stage
+## Modules
 
-| part | module | status |
-|---|---|---|
-| instruments (25 FXPIG symbols; callers may pass their own) | `instruments.py` | built |
-| hourly panel: bars of 5 min or finer, any source and timezone, clock guard, the `gap` of each return | `panel.py` | built, equals the study's builder (plus `gap`) |
-| seasonal profile | `profile.py` | built |
-| calendar: closures, holiday dates, releases, coverage and fetched-month rules | `calendar.py` | built |
-| refit grid, training window, next-bar convention | `schedule.py` | built |
-| F1 HAR seasonal | `forecasters.py` | built, equals the study to ≤ 1e-12 on all 25 symbols |
-| state (`state.json` + `arrays.npz`, no pickle) | `state.py` | built |
-| B3 inputs (42), cross-asset factor | `inputs.py` | built, every column equals the study's to ≤ 1e-10 |
-| F2 (pooled ridge) and F3 (own ridge), α tuning | `forecasters.py` | built; split at one cutoff with fit-side preprocessing, so they depart from the study by design (rows move a median 2.2%; QLIKE at 1h and 4h 1.5-1.9% above the study's, whose split let later information into the fit side; day horizon unchanged); B3 inputs still equal the study's to ≤ 1e-10 |
-| engine: `fit`, `forecast`, `target`, `walk_forward`, `monitor`, `save`, `load`, F1 fallback | `engine.py` | built; live equals walk-forward to ≤ 2e-15 on the fixtures (25 symbols, two refits saved and reloaded) |
-| books V1–V3: span models, σ*², decisions, band, cost, weekly yardstick | `books.py` | built; given the study's weekend-only gap, weights equal the study's to ≤ 2e-14 on all 25 symbols (HKG50 weekly 6.6e-4, the causal span rule) and P&L and variance differ only at the fills on a reopen; with the book's variance (every gap, once) the class mean tracking loss moves between -1.6% and +3.4% |
-| monitors | `monitors.py` | built |
-| hour clock (each hour's clock fields computed once per process) | `clock.py` | built |
+| module | what it holds |
+|---|---|
+| `instruments.py` | instruments (25 FXPIG symbols ship; callers may pass their own) |
+| `panel.py` | the hourly panel: bars of 5 minutes or finer from any source and timezone, the clock guard, the `gap` of each return |
+| `profile.py` | the seasonal (hour-of-week) profile |
+| `calendar.py` | closures, holiday dates, releases, the coverage and fetched-month rules |
+| `schedule.py` | the refit grid, the training window, which bars count as next |
+| `forecasters.py` | F1 (HAR seasonal), the ridge behind F2 and F3, α tuning |
+| `inputs.py` | the 42 B3 inputs and the cross-asset factor |
+| `books.py` | the books V1–V3: span models, σ*², decisions, the band, cost, the weekly yardstick |
+| `monitors.py` | the three monitors |
+| `engine.py` | `VolConfig`, `VolEngine`: `fit`, `forecast`, `target`, `walk_forward`, `monitor`, `save`, `load` |
+| `state.py` | the fitted state (`state.json` + `arrays.npz`, no pickle) |
+| `clock.py` | each hour's clock fields, computed once per process |
 
 ## Recipes
 
@@ -148,8 +147,7 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   they raise the first symbol's error only when every symbol failed.
   `walk_forward` names a symbol without a panel, with an empty one or never forecast in `forecasts.failed`.
 - **Units.** `variance` is the sum of squared hourly log returns expected over the horizon (not annualised).
-- **Refits.** Every 28 days at Monday 00:00 New York on the grid `anchor_origin` + 28k days (default 2025-03-03, the
-  study's), on the 12 months before the anchor. A ridge refit needs the calendar's holidays and releases (every
+- **Refits.** Every 28 days at Monday 00:00 New York on the grid `anchor_origin` + 28k days (default 2025-03-03), on the 12 months before the anchor. A ridge refit needs the calendar's holidays and releases (every
   training month fetched) and the basket panels, and, for F2, the pool panels: `CalendarCoverageError` or `PoolError`
   otherwise. A pool or basket symbol with 4 weeks of training bars or fewer is left out.
 - **Ridge (F2, F3).** One ridge per horizon; training origins end a trading day before the anchor. One cutoff time
@@ -189,8 +187,9 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   grid) at the decision time with `StaleStateError`; walk-forward never uses a state older than one period. Attaching a state fitted under another config or instrument definition raises
   `StateMismatchError` (the config digest covers the instruments).
 - **Next bars.** Live and research use the instrument's trading schedule less the caller's closures
-  (`NextBars.SCHEDULE`); an hour with under 50 open minutes leaves the schedule. `NextBars.PANEL` reproduces the
-  study's convention (the next kept rows) and is for parity checks in `walk_forward` only. Training targets are the
+  (`NextBars.SCHEDULE`); an hour with under 50 open minutes leaves the schedule. `NextBars.PANEL` uses the next
+  kept rows of the panel instead, which reads which hours the panel kept after the fact; `walk_forward` alone accepts
+  it. Training targets are the
   next h kept rows in both modes: V and S are summed over the same rows, so the ratio the HAR fits is consistent.
 - **Outcomes.** `walk_forward` adds `realised`, V_{t,h} over the bars the forecast covers: the next h scheduled bars,
   NaN when one of them is missing from the panel (a thin hour, or a closure the caller did not pass), or the next h
@@ -270,8 +269,8 @@ refits of those weeks, the book sized with the held states' σ*²). Only outcome
 | `state_freshness` | days since the last refit | over 35 (over two refit periods raises `StaleStateError`) |
 
 The thresholds are the class's test-window 95th percentile of every 13-week ratio and the 5th-95th percentiles of the
-daily book's 4-week median q, measured on the 17 symbols that informed no verdict (and BTC and ETH for crypto) with the
-study's method on this toolkit's own forecasts and books; the metal values rest on silver alone.
+daily book's 4-week median q, measured on this toolkit's own forecasts and books over 2025-03-03 to 2026-10-29, on
+17 FXPIG symbols (11 FX, 5 indices, silver) and on BTC and ETH for crypto; the metal values rest on silver alone.
 
 - **Enough history.** A week (7 days counted back from `at`) counts when at least 80% of its scheduled 1h outcomes
   have closed with both forecasts and a realised value (a paired score). The ridge monitor acts only with 12 of the 13
@@ -292,20 +291,16 @@ study's method on this toolkit's own forecasts and books; the metal values rest 
 On the 25 FXPIG symbols, measured on an idle machine: a refit with the default forecasters takes about 1.5 s at an
 α-tuning anchor (about 2.9 s with V3 books, whose α is tuned on the fit side first; a cold start mid-cycle also
 refits the cycle's first anchor). A live `forecast` with F2 at 1h and 4h takes about 97 ms and a live `target` for V3
-books about 87 ms (the spec's gate: 100 ms). A 16-month walk-forward with V3 books takes about a minute. Each hour's clock fields are computed once per process (`clock.py`), and a live decision reads
-only the rows it needs.
+books about 87 ms. A 16-month walk-forward with V3 books takes about a minute. Each hour's clock fields are computed
+once per process (`clock.py`), and a live decision reads only the rows it needs.
 
 ## Tests
 
-`ml/tests/volatility/`. The parity tests read the step 0 fixtures from `OKMICH_VOL_FIXTURES` (default
-`D:/data_dump/fixtures/volatility`) and skip when they are absent; the fixtures are not in the repository. The ridge
-parity test runs the first four anchors by default and every anchor with `OKMICH_VOL_FULL_PARITY=1`. Everything else
-runs on seeded synthetic data everywhere, CI included: causality, live equals walk-forward, the time and state
+`ml/tests/volatility/`, on seeded synthetic data, CI included: causality, live equals walk-forward, the time and state
 contracts, the calendar rules and the fallback, the books' decisions, live `target` equal to walk-forward (daily,
 weekly and band books), the catch-up, the book accounting across a reopen on known prices, the ridge's one cutoff
 and fit-side preprocessing on staggered histories, the monitors with a pause and its clear on a newer state's
-evidence, the hour clock and the causal span rule (`test_review_rulings.py` holds one test per final-review
-ruling), and three regression snapshots: `snapshots/f1_synthetic.json` (17 KB, F1's walk-forward in both next-bar modes
+evidence, the hour clock and the causal span rule, and three regression snapshots: `snapshots/f1_synthetic.json` (17 KB, F1's walk-forward in both next-bar modes
 with closures), `snapshots/ridge_synthetic.json` (8 KB, F2 and F3 across two α retunes and three reuses) and
 `snapshots/books_synthetic.json` (V3 and weekly V1 on the schedule with closures). After an intended change to the
 numbers, regenerate them with

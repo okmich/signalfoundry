@@ -178,7 +178,7 @@ def test_a_symbol_without_a_ridge_fit_falls_back(synthetic_panels, synthetic_cal
     engine = VolEngine(ridge_config()).fit(panels, as_of=ANCHOR, calendar=synthetic_calendar)
     assert "BTCUSDT" not in engine.state.own and "BTCUSDT" in engine.state.ridge_skipped
     # BTCUSDT was EURUSD's only other basket symbol: the cross-asset input is missing on every row, no fit row is
-    # complete, so the pooled fit is skipped too (the study drops incomplete fit rows)
+    # complete, so the pooled fit is skipped too (incomplete fit rows are dropped)
     assert engine.state.pooled is None and "finite ridge fit rows" in engine.state.ridge_skipped["pooled"]
     rows = _ridge_rows(engine.forecast(panels, at=pd.Timestamp("2025-04-15 08:30", tz="UTC"),
                                        calendar=synthetic_calendar).frame)
@@ -335,7 +335,7 @@ def test_alpha_tuning_needs_finite_calibration_targets():
         fit_ridge(x, y, fit_rows, cal_rows, ("a", "b", "c", "d"))
 
 
-# -- the user's review of step 3 --------------------------------------------------------------------------------------
+# -- per-origin calendar coverage and α across a cycle ----------------------------------------------------------------
 def test_coverage_is_decided_per_origin_so_a_longer_run_changes_nothing_earlier(synthetic_panels, synthetic_calendar):
     """The release calendar ends 2025-05-01: origins whose next trading day it covers stay on ridge, later ones fall
     back one by one, and a run ending earlier gives the same earlier rows."""

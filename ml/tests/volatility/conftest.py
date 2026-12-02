@@ -1,12 +1,5 @@
-"""Shared helpers: a synthetic 5-minute market with a clock-shaped volatility, and the step 0 fixture location.
-
-The parity fixtures (promotion step 0) live outside the repository, under ``OKMICH_VOL_FIXTURES`` (default
-``D:/data_dump/fixtures/volatility``); the tests that need them skip when they are absent.
-"""
+"""Shared helpers: a synthetic 5-minute market with a clock-shaped volatility, synthetic releases and calendars."""
 from __future__ import annotations
-
-import os
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,13 +7,7 @@ import pytest
 
 from okmich_quant_ml.volatility import FXPIG_INSTRUMENTS, hourly_panel
 
-FIXTURES = Path(os.environ.get("OKMICH_VOL_FIXTURES", r"D:\data_dump\fixtures\volatility"))
 NY = "America/New_York"
-
-
-def needs_fixtures(*parts: str):
-    path = FIXTURES.joinpath(*parts)
-    return pytest.mark.skipif(not path.exists(), reason=f"step 0 fixtures not found at {path}")
 
 
 def synthetic_five_minute(start: str, end: str, seed: int = 0, crypto: bool = False) -> pd.DataFrame:
@@ -59,7 +46,7 @@ def synthetic_releases(first: str = "2023-01", last: str = "2026-12") -> pd.Data
 
 @pytest.fixture(scope="session")
 def synthetic_calendar():
-    """Holidays from the study's calendars and synthetic monthly releases, every month fetched."""
+    """Holidays from the ``holidays`` package and synthetic monthly releases, every month fetched."""
     from okmich_quant_ml.volatility import HolidayDates, MarketCalendar, ReleaseCalendar
     events = synthetic_releases()
     months = frozenset(pd.period_range("2023-01", "2026-12", freq="M"))

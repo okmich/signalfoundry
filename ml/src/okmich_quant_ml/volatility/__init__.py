@@ -1,9 +1,7 @@
 """Volatility toolkit: forecasting (expected variance from the clock and the market's own level) and vol targeting.
 
-PROMOTED from the lab's volatility forecast horse race (signalfoundry-lab ``research/vol_forecast_horse_race``); the
-promotion spec is ``ideation/vol_forecast_horse_race_promotion.md`` in the lab. Build in progress: this stage holds the
-forecasters (F1 HAR seasonal, F2 pooled ridge on B3, F3 own-symbol ridge on B3), the vol-targeting books (V1 daily,
-V2 F1 band, V3 pooled-ridge band) and the monitors.
+The forecasters (F1 HAR seasonal, F2 pooled ridge on B3, F3 own-symbol ridge on B3), the vol-targeting books (V1
+daily, V2 F1 band, V3 pooled-ridge band) and the monitors; see the package README.
 
     from okmich_quant_ml.volatility import VolConfig, VolEngine, hourly_panels, FXPIG_INSTRUMENTS
     panels = hourly_panels(bars, FXPIG_INSTRUMENTS)                     # bars stamped with their true timezone

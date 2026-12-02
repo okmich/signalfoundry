@@ -1,8 +1,7 @@
-"""The final review's rulings, each test failing with its change reverted: the missed-decision catch-up, issuance
-times, the book accounting across a reopen, the scheduled decision count, closed outcomes only, weekly decision bars
-from the whole week, bad values scoped to what reads them, the one ridge cutoff with fit-side preprocessing, the
-basket read by rows, an unusable smear falling back, malformed inputs, sparse finer bars, unknown costs and the α
-recovery rule."""
+"""Live and accounting contracts: the missed-decision catch-up, issuance times, the book accounting across a reopen,
+the scheduled decision count, closed outcomes only, weekly decision bars from the whole week, bad values scoped to
+what reads them, the one ridge cutoff with fit-side preprocessing, the basket read by rows, an unusable smear falling
+back, malformed inputs, sparse finer bars, unknown costs and the α recovery rule."""
 from __future__ import annotations
 
 import numpy as np
@@ -45,7 +44,7 @@ def _engine(config: VolConfig, panels: dict, *anchors: pd.Timestamp) -> VolEngin
     return engine
 
 
-# -- Q1: a missed V1 decision is caught up at the next call, with that bar's own forecast -------------------------------
+# -- a missed V1 decision is caught up at the next call, with that bar's own forecast -------------------------------
 def test_a_missed_daily_decision_is_caught_up_with_its_own_forecast(synthetic_panels, daily_wf):
     engine = _engine(books_config(), synthetic_panels, START.tz_convert("UTC"), ANCHOR)
     nine = pd.Timestamp("2025-04-15 09:00", tz=NY).tz_convert("UTC")                  # the 10:00 call never ran
@@ -78,7 +77,7 @@ def test_a_missed_weekly_decision_is_caught_up(synthetic_panels):
     assert row.loc["BTCUSDT", "target_w"] == pytest.approx(want["target_w"], rel=1e-12)
 
 
-# -- #1: issuance time next to the information time ---------------------------------------------------------------------
+# -- issuance time next to the information time ---------------------------------------------------------------------
 def test_live_rows_carry_their_issuance_time(synthetic_panels, daily_wf):
     engine = _engine(books_config(), synthetic_panels, ANCHOR)
     at = pd.Timestamp("2025-04-15 17:05", tz="UTC")                                # two bars late: 14:00 is the latest
@@ -91,7 +90,7 @@ def test_live_rows_carry_their_issuance_time(synthetic_panels, daily_wf):
     assert (daily_wf.decisions["issued_at"] == daily_wf.decisions["bar"] + H).all()
 
 
-# -- #2: the book's exposure splits at the fill, the gap counted once ---------------------------------------------------
+# -- the book's exposure splits at the fill, the gap counted once ---------------------------------------------------
 def _fx_five_minute(jump: float) -> pd.DataFrame:
     """Two FX trading days of flat 5-minute bars, the roll hour empty; the reopen opens at ``jump`` x the close."""
     idx = pd.date_range(pd.Timestamp("2025-04-15 09:00", tz=NY), pd.Timestamp("2025-04-16 12:00", tz=NY),
@@ -138,7 +137,7 @@ def test_a_rebalance_into_a_reopen_and_in_a_continuous_session():
     np.testing.assert_allclose(flat["var"].iloc[1:], with_gap(panel)["rv"].iloc[1:], rtol=1e-15)
 
 
-# -- #3: FIXED_ANNUAL annualises on the schedule ----------------------------------------------------------------------
+# -- FIXED_ANNUAL annualises on the schedule ----------------------------------------------------------------------
 def test_a_fixed_annual_target_counts_the_scheduled_decisions(synthetic_panels):
     short = {"BTCUSDT": synthetic_panels["BTCUSDT"].loc["2025-02-15":]}       # six weeks of history at the refit
     config = VolConfig(symbols=("BTCUSDT",), book=BookConfig(target=TargetMode.FIXED_ANNUAL, target_annual_vol=0.4))
@@ -147,7 +146,7 @@ def test_a_fixed_annual_target_counts_the_scheduled_decisions(synthetic_panels):
     assert targets.variance[Cadence.WEEKLY] == pytest.approx(0.16 / 52, rel=0.03)
 
 
-# -- #5: the monitors score only outcomes closed by their time ----------------------------------------------------------
+# -- the monitors score only outcomes closed by their time ----------------------------------------------------------
 def test_the_monitors_score_only_closed_outcomes(synthetic_panels, synthetic_calendar):
     engine = VolEngine(ridge_config()).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
     at = pd.Timestamp("2025-04-21 09:05", tz=NY).tz_convert("UTC")              # Monday's 09:00 bar still forming
@@ -158,7 +157,7 @@ def test_the_monitors_score_only_closed_outcomes(synthetic_panels, synthetic_cal
     assert np.isfinite(full["value"]).all()
 
 
-# -- #6: a weekly book's decision bars come from the whole week ---------------------------------------------------------
+# -- a weekly book's decision bars come from the whole week ---------------------------------------------------------
 def test_a_weekly_run_that_starts_midweek_waits_for_the_next_week(synthetic_panels):
     wednesday = pd.Timestamp("2025-04-09", tz=NY)
     wf = VolEngine(books_config(Cadence.WEEKLY)).walk_forward(synthetic_panels, wednesday,
@@ -167,7 +166,7 @@ def test_a_weekly_run_that_starts_midweek_waits_for_the_next_week(synthetic_pane
     assert len(bars) and (bars.dayofweek == 0).all() and bars[0] == pd.Timestamp("2025-04-14 09:00", tz=NY)
 
 
-# -- #8: a bad value spoils only what reads it ------------------------------------------------------------------------
+# -- a bad value spoils only what reads it ------------------------------------------------------------------------
 def test_a_bad_rv_spoils_only_what_reads_it(synthetic_panels):
     panels = dict(synthetic_panels)
     rv = panels["EURUSD"]["rv"].to_numpy().copy()
@@ -191,7 +190,7 @@ def test_a_bad_rv_spoils_only_what_reads_it(synthetic_panels):
     assert np.isfinite(out[200:400 - 169]).all()                             # the spans after it are whole again
 
 
-# -- #9: one ridge cutoff, fit-side preprocessing -----------------------------------------------------------------------
+# -- one ridge cutoff, fit-side preprocessing -----------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def staggered(synthetic_panels):
     """BTCUSDT's history starts eight months after EURUSD's: per-symbol 85/15 splits would cut at different times."""
@@ -236,7 +235,7 @@ def test_the_ridge_preprocessing_sees_only_the_fit_side(staggered, synthetic_cal
     np.testing.assert_array_equal(w_a.profile.slot_mean, w_b.profile.slot_mean)
 
 
-# -- #10: the basket is read by rows, live and in walk-forward ----------------------------------------------------------
+# -- the basket is read by rows, live and in walk-forward ----------------------------------------------------------
 def test_a_basket_outage_leaves_live_equal_to_walk_forward(synthetic_panels, synthetic_calendar):
     btc = synthetic_panels["BTCUSDT"]
     out = (btc.index >= pd.Timestamp("2025-04-07", tz="UTC")) & (btc.index < pd.Timestamp("2025-04-14", tz="UTC"))
@@ -253,7 +252,7 @@ def test_a_basket_outage_leaves_live_equal_to_walk_forward(synthetic_panels, syn
         assert got.loc[hz, "variance"] == pytest.approx(want.loc[("EURUSD", bar, hz), "variance"], rel=1e-12)
 
 
-# -- #11: a member without a usable smear falls back -----------------------------------------------------------------
+# -- a member without a usable smear falls back -----------------------------------------------------------------
 def test_a_member_without_a_usable_span_smear_falls_back_to_f1(synthetic_panels, synthetic_calendar):
     """EURUSD is the basket's only member, so its own cross-asset input is empty and its span-ridge rows are never
     complete: no smear for it, and its V3 book uses F1's span model."""
@@ -268,7 +267,7 @@ def test_a_member_without_a_usable_span_smear_falls_back_to_f1(synthetic_panels,
     assert row["model"] == "har_seasonal" and "unavailable" in row["reason"] and np.isfinite(row["target_w"])
 
 
-# -- #12: one malformed panel never stops the others ---------------------------------------------------------------
+# -- one malformed panel never stops the others ---------------------------------------------------------------
 def test_malformed_panels_fail_only_their_symbol(synthetic_panels):
     engine = VolEngine(books_config()).fit(synthetic_panels, as_of=ANCHOR)
     at = pd.Timestamp("2025-04-15 14:05", tz="UTC")
@@ -286,7 +285,7 @@ def test_malformed_panels_fail_only_their_symbol(synthetic_panels):
     assert wf.decisions.empty and "EURUSD book" not in wf.forecasts.failed
 
 
-# -- #13: a 5-minute bucket of finer bars needs 5/6 of them ----------------------------------------------------------
+# -- a 5-minute bucket of finer bars needs 5/6 of them ----------------------------------------------------------
 def test_sparse_finer_bars_do_not_make_complete_buckets():
     idx = pd.date_range("2025-04-15 12:00", periods=13, freq="min", tz="UTC")       # minutes 0-12 of the hour
     bars = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0}, index=idx)
@@ -300,7 +299,7 @@ def test_sparse_finer_bars_do_not_make_complete_buckets():
     assert len(five_minute_bars(thirty.drop(thirty.index[[1, 2]]), "X")) == 11     # 8 of 10: dropped
 
 
-# -- #14: an unknown cost stays unknown in the weekly report -----------------------------------------------------------
+# -- an unknown cost stays unknown in the weekly report -----------------------------------------------------------
 def test_a_week_that_traded_at_an_unknown_spread_has_no_net():
     idx = pd.date_range("2025-04-14 13:00", periods=24 * 15, freq="h", tz="UTC")
     panel = pd.DataFrame({"ret": 0.0, "gap": 0.0, "rv": 1e-6, "close": 1.0}, index=idx)
@@ -315,7 +314,7 @@ def test_a_week_that_traded_at_an_unknown_spread_has_no_net():
     assert np.isfinite(wk["net"]).all()
 
 
-# -- #16: one α recovery rule, live and in walk-forward ----------------------------------------------------------------
+# -- one α recovery rule, live and in walk-forward ----------------------------------------------------------------
 def test_a_cold_refit_recovers_alpha_like_walk_forward(synthetic_panels):
     """March 2024 is missing from the release calendar: the cycle's first two anchors cannot fit the ridge, the third
     can. Walk-forward tunes there; a cold live refit at the third skips the failed anchors and tunes there too."""

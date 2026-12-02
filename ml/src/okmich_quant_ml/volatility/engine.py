@@ -5,7 +5,7 @@ same calls in a loop over the refit grid and the only research entry point; ``mo
 forecasters are F1 (HAR seasonal), F2 (ridge on B3, pooled over the pool symbols) and F3 (ridge on B3, own symbol); the
 books are V1 (daily or weekly decisions) and the band books V2 and V3 (``books.py``).
 
-Time contract (spec §4.7):
+Time contract:
 - A bar is stamped at its open and closes an hour later. ``fit(as_of)`` reads only bars closed by ``as_of``, and
   ``forecast(at)`` forecasts from the latest bar closed by ``at``, so a bar still forming is never read.
 - The forecast for bar t uses the state of the latest anchor at or before t, in live and in walk-forward alike. The bar
@@ -23,7 +23,7 @@ Time contract (spec §4.7):
   (``ridge_skipped`` for the ridge models); ``fit`` raises ``PanelError`` only when no symbol can be fitted.
   ``forecast`` returns the symbols it could forecast and puts each other symbol's error in ``VolForecast.failed``; it
   raises (the first symbol's error) only when no symbol could be forecast.
-- Ridge α (spec §3.4) is tuned at every ``retune_every``-th anchor of the grid and reused until the next: from a held
+- Ridge α is tuned at every ``retune_every``-th anchor of the grid and reused until the next: from a held
   state of the same cycle, else tuned again at the cycle's first anchor, so the α of an anchor never depends on where a
   run started (live = walk-forward).
 - A ridge forecast needs the calendar's holidays and releases, covering its inputs (``CalendarCoverageError``), and the
@@ -177,7 +177,7 @@ class VolConfig:
 
     @classmethod
     def default(cls, symbols: Iterable[str], **kwargs) -> "VolConfig":
-        """The spec's default use (§4.2, §7): ridge at 1h and 4h, F2 on the non-crypto pool symbols and F3 on crypto
+        """The default use: ridge at 1h and 4h, F2 on the non-crypto pool symbols and F3 on crypto
         and on symbols outside the pool; F1 next day. A symbol whose ridge model cannot be fitted yet (under 4 weeks of
         bars) gets F1 under ``Fallback.AUTO``."""
         if "forecaster" in kwargs:
@@ -243,7 +243,7 @@ class VolConfig:
 
 @dataclass(frozen=True)
 class VolForecast:
-    """One row per symbol × bar × horizon (spec §4.5); ``walk_forward`` adds ``realised`` (V_{t,h}). ``model`` is the
+    """One row per symbol × bar × horizon; ``walk_forward`` adds ``realised`` (V_{t,h}). ``model`` is the
     forecaster that produced the row and ``reason`` why it is not the configured one (empty otherwise);
     ``variance_f1`` is F1's forecast for the same row and ``variance_ridge`` the configured ridge's (NaN where none
     could be made; still made while the ridge monitor has the symbol on F1): the ridge monitor scores one against the
@@ -279,7 +279,7 @@ BOOK_COLUMNS = ["symbol", "bar", "decision_bar", "target_w", "held_w", "next_w",
 
 @dataclass(frozen=True)
 class BookDecision:
-    """One row per booked symbol (spec §4.5), the columns of ``WalkForward.decisions``: ``decision_bar`` (whose span
+    """One row per booked symbol, the columns of ``WalkForward.decisions``: ``decision_bar`` (whose span
     forecast sized it), ``target_w`` (the rule's weight), ``held_w`` (held before), ``next_w`` (to hold from the next
     bar), ``trade``, the span forecast and σ*² behind it, the span model used and why not the configured one, and
     ``issued_at``."""
@@ -1147,7 +1147,7 @@ class VolEngine:
     def walk_forward(self, panels: Mapping[str, pd.DataFrame], start: pd.Timestamp, end: pd.Timestamp | None = None,
                      next_bars: NextBars | None = None, calendar: MarketCalendar | None = None) -> WalkForward:
         """Refit on the grid and forecast only out of sample: every origin in [start, end] uses the state of the latest
-        anchor at or before it. ``next_bars`` defaults to the config's; ``NextBars.PANEL`` is the study's convention
+        anchor at or before it. ``next_bars`` defaults to the config's; ``NextBars.PANEL`` takes the next kept rows
         (the calendar's closures apply to ``NextBars.SCHEDULE`` only). A symbol without a panel, with an empty one or
         with no forecast in the run is named in ``forecasts.failed``; ``PanelError`` when no symbol has a forecast. The
         ridge monitor's pauses do not apply (they are the live calls'), and the books' σ*² is measured at the run's
