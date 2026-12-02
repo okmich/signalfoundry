@@ -431,38 +431,110 @@ def rogers_satchell_volatility(open_: ArrayLike, high: ArrayLike, low: ArrayLike
     return _to_output_type(rs_vol.values, index, name='rogers_satchell_vol')
 
 
+_MU1 = np.sqrt(2.0 / np.pi)  # E|Z| for standard normal Z; bipower variation is scaled by 1 / _MU1**2
+
+
+def _bars_per_year(freq_minutes: float, trading_hours_per_day: float, trading_days_per_year: float) -> float:
+    return trading_days_per_year * trading_hours_per_day * 60.0 / freq_minutes
+
+
+def _window_first(index: pd.DatetimeIndex, window_str: str) -> np.ndarray:
+    """Position of the first row inside each row's trailing time window (t - window, t]."""
+    stamps = index.as_unit("ns").asi8
+    return np.searchsorted(stamps, stamps - pd.Timedelta(window_str).value, side="right")
+
+
+def _window_sum(values: np.ndarray, first: np.ndarray) -> np.ndarray:
+    """Sum of values[first[i] .. i] for each row i, each window summed on its own (no running total, so a large value
+    leaving a window cannot cost the small ones their precision); NaN when the window holds a NaN."""
+    n = len(values)
+    rows = np.arange(n)
+    count = rows - first + 1
+    total = np.zeros(n)
+    for k in range(int(count.max()) if n else 0):                  # windows are short: a few dozen rows at most
+        take = count > k
+        total[take] += values[rows[take] - k]
+    return total
+
+
+def _rolling_rv(r: pd.Series, window_str: str, bars_per_year: Optional[float]) -> pd.Series:
+    """RV over each trailing time window of the log returns ``r``: sqrt(sum r**2) over the window's n returns, or
+    annualised sqrt(sum r**2 / n * bars_per_year). A window holding a missing (NaN) return is NaN."""
+    values = r.to_numpy(dtype=np.float64)
+    first = _window_first(r.index, window_str)
+    total = _window_sum(values ** 2, first)
+    if bars_per_year is not None:
+        total = total / (np.arange(len(values)) - first + 1) * bars_per_year
+    return pd.Series(np.sqrt(total), index=r.index)
+
+
+def _rv_bpv_jv(r: pd.Series, window_str: str, bars_per_year: Optional[float]) -> Tuple[pd.Series, pd.Series, pd.Series]:
+    """RV, BPV and JV of the NaN-free log returns ``r`` over a trailing time window.
+
+    BPV uses the products |r_i||r_{i-1}| whose two returns both lie inside the window: n returns give n - 1 products.
+    Unannualised each is a window total: RV = sqrt(sum r_i**2), BPV = sqrt(mu1**-2 * n / (n - 1) * sum of products)
+    (the usual small-sample factor, so BPV and RV estimate the same total). Annualised, each total is divided by its
+    own count (returns for RV, products for BPV) and multiplied by ``bars_per_year``. JV = sqrt(max(0, RV**2 -
+    BPV**2)) on the returned RV and BPV. A window with a single return has no BPV.
+    """
+    rv = _rolling_rv(r, window_str, bars_per_year)
+    abs_r = np.abs(r.to_numpy(dtype=np.float64))
+    n = len(abs_r)
+    products = np.zeros(n)
+    products[1:] = abs_r[1:] * abs_r[:-1]                          # |r_t||r_{t-1}|, stamped at t
+    first = _window_first(r.index, window_str)
+    n_returns = np.arange(n) - first + 1
+    n_products = n_returns - 1                                     # the first row's product reaches outside
+    total = _window_sum(products, np.minimum(first + 1, np.arange(n)))
+    total = np.where(n_products > 0, total, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if bars_per_year is None:
+            bpv_var = total / (_MU1 ** 2) * n_returns / n_products
+        else:
+            bpv_var = total / (_MU1 ** 2) / n_products * bars_per_year
+    bpv = pd.Series(np.sqrt(bpv_var), index=r.index)
+    jv = np.sqrt(np.maximum(0, rv ** 2 - bpv ** 2))
+    return rv, bpv, jv
+
+
 def realized_volatility(close: ArrayLike, window: int = 60, freq_minutes: int = 5, trading_hours_per_day: float = 24,
                         trading_days_per_year: int = 252, reset_daily: bool = False, annualize: bool = True) -> pd.Series:
     """
-    Compute realized volatility (single horizon) using
-    the sum of squared log returns over a time-based rolling window.
+    Realized volatility (single horizon) from the squared log returns in a trailing time window.
 
     Parameters
     ----------
     close : array-like or pd.Series
         Series of closing prices indexed by DatetimeIndex.
     window : int, default=60
-        Lookback window in minutes (e.g. 60 = 1 hour on 5-min data).
+        Lookback window in minutes (e.g. 60 = 1 hour, 12 returns on 5-min data).
     freq_minutes : int, default=5
-        Bar frequency in minutes.
+        Bar frequency in minutes. Used only for annualization.
     trading_hours_per_day : float, default=24
-        Used for annualization scaling (6.5 for equities, 24 for FX/crypto).
+        Used for annualization (6.5 for equities, 24 for FX/crypto).
     trading_days_per_year : int, default=252
         Trading days per year for annualization.
     reset_daily : bool, default=False
         If True, resets calculation each trading day (intraday volatility only).
     annualize : bool, default=True
-        Whether to scale volatility to annualized units.
+        If True, return the annualized volatility; if False, the window's realized volatility.
 
     Returns
     -------
     pd.Series
-        Realized volatility series labeled as 'rv_{window}m'.
+        Realized volatility series named 'rv_{window}'.
 
     Notes
     -----
-    - Realized volatility is sqrt(sum of squared log returns)
-    - Uses time-based rolling window ('Xm') for consistent horizons
+    - With n returns r_i in the window:
+        * ``annualize=False``: sqrt(sum r_i**2), the volatility realized over the window itself.
+        * ``annualize=True``: sqrt(sum r_i**2 / n * bars_per_year), where bars_per_year =
+          trading_days_per_year * trading_hours_per_day * 60 / freq_minutes. This is the mean squared return per bar
+          scaled to a year, so levels from different window lengths are directly comparable.
+    - n is the number of returns actually in the window, so windows shortened by data gaps or the start of the series
+      are annualized from the returns they hold.
+    - A window that contains a missing (NaN) return is NaN.
+    - Uses a time-based rolling window ('Xmin').
 
     Example
     -------
@@ -481,26 +553,14 @@ def realized_volatility(close: ArrayLike, window: int = 60, freq_minutes: int = 
     else:
         groups = [(None, log_rets)]
 
-    if annualize:
-        minutes_per_year = trading_days_per_year * trading_hours_per_day * 60
-        scale = np.sqrt(minutes_per_year / freq_minutes)
-    else:
-        scale = 1.0
-
-    rv_series_list = []
-
+    bars_per_year = _bars_per_year(freq_minutes, trading_hours_per_day, trading_days_per_year) if annualize else None
     window_str = f"{window}min"
-    for _, group in groups:
-        rv = group.rolling(window=window_str).apply(
-            lambda x: np.sqrt(np.sum(x**2)), raw=True
-        )
-        rv_series_list.append(rv)
+    rv_series_list = [_rolling_rv(group, window_str, bars_per_year)
+                      for _, group in groups]
 
     rv_concat = pd.concat(rv_series_list)
     rv_concat.name = f"rv_{window}"
-
-    # --- Scale and return
-    return rv_concat * scale
+    return rv_concat
 
 
 def realized_volatility_for_windows(close: ArrayLike, windows: List[int] = None, freq_minutes: int = 5,
@@ -508,6 +568,8 @@ def realized_volatility_for_windows(close: ArrayLike, windows: List[int] = None,
                                     reset_daily: bool = False, annualize: bool = True) -> pd.DataFrame:
     """
     Compute realized volatility for multiple time horizons simultaneously.
+
+    Each column is ``realized_volatility`` at that window, so annualized levels are comparable across windows.
 
     Parameters
     ----------
@@ -527,7 +589,7 @@ def realized_volatility_for_windows(close: ArrayLike, windows: List[int] = None,
     reset_daily : bool, default=False
         If True, resets calculation at daily boundaries.
     annualize : bool, default=True
-        Whether to scale volatility to annualized units.
+        If True, sqrt(sum r**2 / n * bars_per_year) with n returns in the window; if False, sqrt(sum r**2).
 
     Returns
     -------
@@ -549,28 +611,13 @@ def realized_volatility_for_windows(close: ArrayLike, windows: List[int] = None,
     else:
         grouped = [(None, log_rets)]
 
-    if annualize:
-        minutes_per_year = trading_days_per_year * trading_hours_per_day * 60
-        scale = np.sqrt(minutes_per_year / freq_minutes)
-    else:
-        scale = 1.0
-
+    bars_per_year = _bars_per_year(freq_minutes, trading_hours_per_day, trading_days_per_year) if annualize else None
     result = pd.DataFrame(index=close.index)
-
-    # --- Compute realized volatility per window
     for window in windows:
         window_str = f"{window}min"
-        rv_series_list = []
-
-        for _, group in grouped:
-            # Realized variance = rolling sum of squared returns
-            rv = group.rolling(window=window_str).apply(
-                lambda x: np.sqrt(np.sum(x**2)), raw=True
-            )
-            rv_series_list.append(rv)
-
-        rv_concat = pd.concat(rv_series_list)
-        result[f"rv_{window}"] = rv_concat * scale
+        rv_series_list = [_rolling_rv(group, window_str, bars_per_year)
+                          for _, group in grouped]
+        result[f"rv_{window}"] = pd.concat(rv_series_list)
     return result
 
 
@@ -584,7 +631,7 @@ def realized_volatility_with_bipower_jump_variations(close: ArrayLike, window: i
     Computes multiple realized volatility measures:
       • Realized Volatility (RV): sqrt(sum of squared log returns)
       • Bipower Variation (BPV): robust to jumps
-      • Jump Variation (JV): difference between RV² and BPV²
+      • Jump Variation (JV): sqrt(max(0, RV² - BPV²))
 
     Definitions
     =================================
@@ -602,11 +649,22 @@ def realized_volatility_with_bipower_jump_variations(close: ArrayLike, window: i
     Rising RV, Constant BV <=> Rising JV - Sudden shock/news (Huge spreads, rising gaps, Sudden shock/news)
     Rising RV, Rising BV <=> constant JV - Trend acceleration or high activity (Active, tradable market)
 
+    Units
+    =====================================
+    - BPV sums the products |r_i||r_{i-1}| whose two returns both lie inside the window: n returns, n - 1 products.
+    - ``annualize=False``: window totals, RV = sqrt(sum r_i²) and BPV = sqrt(μ1⁻² n / (n - 1) sum |r_i||r_{i-1}|),
+      μ1 = sqrt(2/π) (the small-sample factor n / (n - 1) puts BPV on RV's scale).
+    - ``annualize=True``: each total is divided by its own count in the window (returns for RV, products for BPV) and
+      scaled by bars_per_year = trading_days_per_year * trading_hours_per_day * 60 / freq_minutes, so levels from
+      different window lengths are directly comparable.
+    - JV is computed from the returned RV and BPV, so JV² = max(0, RV² - BPV²) holds in both units.
+    - Missing (NaN) returns are dropped before rolling, so counts are of the valid returns in the window.
+
     Parameters
     ----------
     close : array-like or pd.Series of close prices indexed by timestamps.
     window : int - Lookback windows in minutes (e.g. 60=1h, 180=3h, 360=6h).
-    freq_minutes : int, default=5 - Bar frequency in minutes.
+    freq_minutes : int, default=5 - Bar frequency in minutes. Used only for annualization.
     trading_hours_per_day : float, default=24 - Used for annualization scaling (6.5 for equities, 24 for crypto/FX).
     trading_days_per_year : int, default=252 - Number of trading days per year.
     reset_daily : bool, default=False - If True, resets window at daily boundaries (intraday analysis).
@@ -614,7 +672,7 @@ def realized_volatility_with_bipower_jump_variations(close: ArrayLike, window: i
 
     Returns
     -------
-    Tuple of pd.Series
+    Tuple of pd.Series, indexed by the bars with a valid return (the first bar is not included)
           rv_{window}   : realized volatility
           bpv_{window}  : bipower variation (jump-robust volatility)
           jv_{window}   : jump variation
@@ -626,8 +684,8 @@ def realized_volatility_with_bipower_jump_variations(close: ArrayLike, window: i
 
     Example
     -------
-    >>> rv_df = realized_volatility_with_bipower_jump_variations(close, 60, freq_minutes=5)
-    >>> rv_df.tail()
+    >>> rv, bpv, jv = realized_volatility_with_bipower_jump_variations(close, 60, freq_minutes=5)
+    >>> rv.tail()
     """
 
     # --- Input validation
@@ -648,47 +706,10 @@ def realized_volatility_with_bipower_jump_variations(close: ArrayLike, window: i
     else:
         groups = [(None, log_rets)]
 
-    # --- Annualization factor
-    if annualize:
-        minutes_per_year = trading_days_per_year * trading_hours_per_day * 60
-        scale = np.sqrt(minutes_per_year / freq_minutes)
-    else:
-        scale = 1.0
-
-    result = pd.DataFrame(index=close.index)
-
+    bars_per_year = _bars_per_year(freq_minutes, trading_hours_per_day, trading_days_per_year) if annualize else None
     window_str = f"{window}min"
-    rv_list, bpv_list, jv_list = [], [], []
-    for _, group in groups:
-        # Drop NaNs early
-        r = group.dropna()
-
-        # --- 1. Realized Variance (RV)
-        rv = r.rolling(window=window_str).apply(
-            lambda x: np.sqrt(np.sum(x**2)), raw=True
-        )
-
-        # --- 2. Bipower Variation (BPV)
-        # BPV = μ1^-2 * Σ |r_i| * |r_{i-1}|
-        mu1 = np.sqrt(2 / np.pi)
-        abs_r = np.abs(r)
-        bpv_vals = abs_r * abs_r.shift(1)
-        bpv = bpv_vals.rolling(window=window_str).sum() / (mu1**2)
-        bpv = np.sqrt(bpv)
-
-        # --- 3. Jump Variation (JV)
-        # JV = max(0, RV² - BPV²)
-        jv = np.sqrt(np.maximum(0, rv**2 - bpv**2))
-
-        rv_list.append(rv)
-        bpv_list.append(bpv)
-        jv_list.append(jv)
-
-    # --- Combine results
-    rv = pd.concat(rv_list) * scale
-    bpv = pd.concat(bpv_list) * scale
-    jv = pd.concat(jv_list) * scale
-
+    parts = [_rv_bpv_jv(group.dropna(), window_str, bars_per_year) for _, group in groups]
+    rv, bpv, jv = (pd.concat([part[k] for part in parts]) for k in range(3))
     return rv, bpv, jv
 
 
@@ -696,6 +717,24 @@ def realized_volatility_window_with_bipower_jump_variations(close: ArrayLike, wi
                                                             freq_minutes: int = 5, trading_hours_per_day: float = 24,
                                                             trading_days_per_year: int = 252, reset_daily: bool = False,
                                                             annualize: bool = True) -> pd.DataFrame:
+    """
+    RV, BPV and JV at several time windows: ``realized_volatility_with_bipower_jump_variations`` per window.
+
+    Parameters
+    ----------
+    close : array-like or pd.Series of close prices indexed by timestamps.
+    windows : list of int, default=[60, 180, 360] - Lookback windows in minutes, not bar counts.
+    freq_minutes : int, default=5 - Bar frequency in minutes. Used only for annualization.
+    trading_hours_per_day : float, default=24 - Used for annualization scaling (6.5 for equities, 24 for crypto/FX).
+    trading_days_per_year : int, default=252 - Number of trading days per year.
+    reset_daily : bool, default=False - If True, resets window at daily boundaries (intraday analysis).
+    annualize : bool, default=True - If True, per-bar means scaled to a year (comparable across windows); if False,
+        window totals. See ``realized_volatility_with_bipower_jump_variations`` for the formulas.
+
+    Returns
+    -------
+    pd.DataFrame on ``close.index`` with columns rv_{window}, bpv_{window} and jv_{window} for each window.
+    """
     # --- Input validation: normalize first, then check index type
     if windows is None:
         windows = [60, 180, 360]
@@ -716,49 +755,13 @@ def realized_volatility_window_with_bipower_jump_variations(close: ArrayLike, wi
     else:
         groups = [(None, log_rets)]
 
-    # --- Annualization factor
-    if annualize:
-        minutes_per_year = trading_days_per_year * trading_hours_per_day * 60
-        scale = np.sqrt(minutes_per_year / freq_minutes)
-    else:
-        scale = 1.0
-
+    bars_per_year = _bars_per_year(freq_minutes, trading_hours_per_day, trading_days_per_year) if annualize else None
     result = pd.DataFrame(index=close.index)
-
-    # --- Loop through horizons
     for window in windows:
         window_str = f"{window}min"
-        rv_list, bpv_list, jv_list = [], [], []
-
-        for _, group in groups:
-            # Drop NaNs early
-            r = group.dropna()
-
-            # --- 1. Realized Variance (RV)
-            rv = r.rolling(window=window_str).apply(
-                lambda x: np.sqrt(np.sum(x**2)), raw=True
-            )
-
-            # --- 2. Bipower Variation (BPV)
-            # BPV = μ1^-2 * Σ |r_i| * |r_{i-1}|
-            mu1 = np.sqrt(2 / np.pi)
-            abs_r = np.abs(r)
-            bpv_vals = abs_r * abs_r.shift(1)
-            bpv = bpv_vals.rolling(window=window_str).sum() / (mu1**2)
-            bpv = np.sqrt(bpv)
-
-            # --- 3. Jump Variation (JV)
-            # JV = max(0, RV² - BPV²)
-            jv = np.sqrt(np.maximum(0, rv**2 - bpv**2))
-
-            rv_list.append(rv)
-            bpv_list.append(bpv)
-            jv_list.append(jv)
-
-        # --- Combine results
-        result[f"rv_{window}"] = pd.concat(rv_list) * scale
-        result[f"bpv_{window}"] = pd.concat(bpv_list) * scale
-        result[f"jv_{window}"] = pd.concat(jv_list) * scale
+        parts = [_rv_bpv_jv(group.dropna(), window_str, bars_per_year) for _, group in groups]
+        for k, name in enumerate(("rv", "bpv", "jv")):
+            result[f"{name}_{window}"] = pd.concat([part[k] for part in parts])
 
     return result
 
@@ -772,18 +775,20 @@ def volatility_signature(close: ArrayLike, short_window: int = 12, long_window: 
 
     Parameters:
     -----------
-    close : pd.Series - closing prices
+    close : pd.Series - closing prices, indexed by DatetimeIndex
     short_window : int, default=12
-        Lookback period for short-term volatility (e.g., 12 periods = 1 hour for 5min bars)
+        Lookback in bars for short-term volatility (e.g., 12 bars = 1 hour for 5min bars)
     long_window : int, default=72
-        Lookback period for long-term volatility (e.g., 72 periods = 6 hours for 5min bars)
+        Lookback in bars for long-term volatility (e.g., 72 bars = 6 hours for 5min bars)
     freq_minutes : int, default=5
-        Bar frequency in minutes (for context)
+        Bar frequency in minutes. The windows are measured in time as ``window * freq_minutes`` minutes.
 
     Returns:
     --------
     pd.Series
-        Ratio of short-term to long-term volatility. Values indicate:
+        Ratio of the annualized realized volatility over the short window to that over the long window (see
+        ``realized_volatility``). Both are per-bar levels, so the ratio is about 1 when volatility is the same over
+        both horizons. Values indicate:
         - > 1.2: High volatility trending regime
         - 0.8-1.2: Transition/neutral regime
         - < 0.8: Low volatility mean reversion regime
@@ -841,74 +846,55 @@ def volatility_signature(close: ArrayLike, short_window: int = 12, long_window: 
     >>> # Low vol mean reversion: signature < 0.8
     >>> # Crisis mode: signature > 1.5
     """
-    short_realized_vol = realized_volatility(close, short_window, freq_minutes)
-    long_realized_vol = realized_volatility(close, long_window, freq_minutes)
+    short_realized_vol = realized_volatility(close, short_window * freq_minutes, freq_minutes)
+    long_realized_vol = realized_volatility(close, long_window * freq_minutes, freq_minutes)
     signature = short_realized_vol / (long_realized_vol + 1e-09)
     return signature
 
 
 def volatility_ratio(high: ArrayLike, low: ArrayLike, close: ArrayLike, window: int = 20, freq_minutes: int = 5) -> ArrayLike:
     """
-    Ratio of Parkinson volatility to realized volatility (intra-bar vs close-to-close).
-
-    POWERFUL indicator of market microstructure and quant behavior.
+    Ratio of Parkinson (high-low range) volatility to close-to-close realized volatility, both per bar.
 
     Parameters:
     -----------
     high : pd.Series - high prices
     low : pd.Series - low prices
-    close : pd.Series - closing prices
-    window : int, default=20 - Window for Parkinson and Realized volatility
-    freq_minutes : int, default=20 - bars frequency
+    close : pd.Series - closing prices, indexed by DatetimeIndex
+    window : int, default=20 - lookback in bars for both estimators
+    freq_minutes : int, default=5 - bar frequency in minutes; the realized leg uses the time window
+        ``window * freq_minutes`` minutes
 
     Returns:
     --------
-    pd.Series - Ratio of Parkinson to realized volatility
+    pd.Series - sqrt(mean over the last ``window`` bars of ln(H/L)² / (4 ln 2)) divided by
+        sqrt(mean of the squared close-to-close log returns in the last ``window * freq_minutes`` minutes)
 
-    Interpretation Guide:
-    --------------------
-    • RATIO > 1.5: Extreme panic/disorderly quant (AVOID mean reversion)
-    • RATIO 1.0-1.5: Elevated intra-bar activity (CAUTION with reversions)
-    • RATIO 0.8-1.0: Normal market functioning (GOOD for all strategies)
-    • RATIO < 0.8: Efficient price discovery (EXCELLENT for mean reversion)
-
-    Significance and Usage:
-    ----------------------
-    • MICROSTRUCTURE: Reveals the quality of price discovery
-    • LIQUIDITY: High ratio = poor liquidity, wide spreads
-    • PANIC METER: Measures emotional vs rational quant
-    • GAP PREDICTION: Best predictor of overnight gap risk
-
-    Trading Applications:
-    --------------------
-    • STRATEGY SELECTION: High ratio → avoid mean reversion strategies
-    • RISK MANAGEMENT: Reduce position sizes during high ratio periods
-    • ENTRY TIMING: Enter mean reversion trades only when ratio < 0.9
-    • EXIT SIGNAL: High ratio spikes often precede trend reversals
-
-    Critical Insights:
-    -----------------
-    • A ratio > 1 suggests intra-bar volatility exceeded close-to-close movement
-    • This indicates emotional/panic quant rather than rational price discovery
-    • Consistently high ratios often precede major market turning points
+    Interpretation:
+    ---------------
+    • Both legs estimate the per-bar volatility, so the ratio is about 1 on a random walk whose high and low are
+      observed finely within each bar (sparse intrabar sampling understates the range and pulls it below 1).
+    • RATIO > 1: the intra-bar range is large relative to close-to-close moves (prices travel and come back within
+      bars: choppy, reverting or noisy trading).
+    • RATIO < 1: close-to-close moves are large relative to the range (moves carry through bar boundaries, or gaps
+      between bars).
     """
-    # Convert to numpy for Numba function
     high_arr, _ = _to_numpy(high)
     low_arr, _ = _to_numpy(low)
     _, index = _to_numpy(close)
+    high_arr = np.asarray(high_arr, dtype=np.float64)
+    low_arr = np.asarray(low_arr, dtype=np.float64)
 
-    # Parkinson volatility (numba function, returns numpy)
-    parkinson_vol = _parkinson_volatility_nb(high_arr, low_arr, window)
-    # Realized volatility (handles both types)
-    realized_vol = realized_volatility(close, window, freq_minutes, annualize=True)
+    # Parkinson per-bar variance, averaged over the last `window` bars
+    hl_sq = (np.log(high_arr) - np.log(low_arr)) ** 2 / (4.0 * np.log(2.0))
+    parkinson_bar = np.sqrt(pd.Series(hl_sq).rolling(window, min_periods=window).mean().to_numpy())
 
-    # Get realized_vol as numpy array
-    if isinstance(realized_vol, pd.Series):
-        realized_vol = realized_vol.values
+    # Close-to-close per-bar volatility over the same span in time: annualized RV divided by its annualization factor
+    realized_vol = realized_volatility(close, window * freq_minutes, freq_minutes, trading_hours_per_day=24,
+                                       trading_days_per_year=252, annualize=True)
+    realized_bar = np.asarray(realized_vol, dtype=np.float64) / np.sqrt(_bars_per_year(freq_minutes, 24, 252))
 
-    # Compute ratio
-    ratio = parkinson_vol / (realized_vol + 1e-9)
-
+    ratio = parkinson_bar / (realized_bar + 1e-12)
     return _to_output_type(ratio, index, name='volatility_ratio')
 
 

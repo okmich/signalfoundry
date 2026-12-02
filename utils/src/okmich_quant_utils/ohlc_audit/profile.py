@@ -115,5 +115,11 @@ class BrokerProfile:
             df.index.name = "raw"
         return df
 
+    def closures(self, name: str, start: pd.Timestamp, end: pd.Timestamp, unscheduled: bool = False) -> pd.DataFrame:
+        """The symbol's venue closures overlapping [start, end) (``calendar.closure_windows`` of its session): the
+        scheduled ones, plus those of unscheduled events (outages) with ``unscheduled=True``."""
+        from .calendar import closure_windows
+        return closure_windows(self.sessions[self.symbol(name).session], start, end, unscheduled)
+
     def symbols_in(self, asset_class: AssetClass) -> list[str]:
         return sorted(s.name for s in self.symbols.values() if s.asset_class is asset_class)

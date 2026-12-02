@@ -3,7 +3,8 @@ from typing import List, Optional
 import pandas as pd
 
 from ._atr import atr, ttr_ema_ratio, atr_ratio, atr_sma_ratio
-from ._volatility import volatility_ratio, parkinson_volatility, volatility_signature, garman_klass_volatility, \
+from ._volatility import volatility_ratio, parkinson_volatility, volatility_signature as volatility_signature, \
+    garman_klass_volatility, \
     rolling_volatility, realized_volatility, realized_volatility_for_windows, \
     realized_volatility_with_bipower_jump_variations, rogers_satchell_volatility, yang_zhang_volatility, \
     volume_weighted_volatility, realized_volatility_window_with_bipower_jump_variations, volatility_of_volatility, \
@@ -95,10 +96,8 @@ def core_volatility_features(df: pd.DataFrame, window: int = 20, long_window: in
         for col in rv_df.columns:
             result[col] = rv_df[col]
 
-        result["vol_signature"] = volatility_signature(
-            close_price, short_window=rv_windows[0], long_window=rv_windows[-1],
-            freq_minutes=freq_minutes,
-        )
+        # volatility_signature on the rv windows: short over long annualized RV (≈ 1 when volatility is flat)
+        result["vol_signature"] = rv_df[f"rv_{rv_windows[0]}"] / (rv_df[f"rv_{rv_windows[-1]}"] + 1e-09)
         result["vol_ratio"] = volatility_ratio(high_price, low_price, close_price,
                                                 window=window, freq_minutes=freq_minutes)
 

@@ -105,15 +105,18 @@ Binance and IB adapters. P6 adds a second profile, audit-only, to prove the core
   - +9 h to 2026-08-29.
   - +6 h from the 2026-08-30 week.
   - +7 h from the 2026-10-29 splice.
+  - +15.5 h from raw 2026-11-20 21:45 (export of 2026-11-28). The next 8.5 h of raw stamps interleave both clocks.
 - **Per-symbol overrides**, each marked `confirmed` or `proposed`:
   - USDCAD, week of 2026-08-23: +6 h.
-  - AUD pairs, 2026-09-14..18 and 09-29..10-16: +9 h. 09-09..11 is mixed.
+  - AUD pairs, 2026-09-14..18, 09-29..10-16 and 2026-11-12..20: +9 h. 09-09..11 is mixed, and so is 11-11.
+  - Crypto keeps +7 h from the 2026-11-20 seam to raw 11-21 19:20.
 - **Sessions and holidays:**
   - Session templates are derived once from the data, reviewed, then frozen. Broker CFD hours differ from the
     exchange's.
   - Holidays come from the `holidays` package (installed): XNYS, XETR, XHKG, XJPX. FX closures (Dec 25, Jan 1) are
     listed in the profile.
   - A US early-close rule covers metals and US-index CFDs.
+  - Each holiday rule may carry closures: the span of its window the venue is closed on every observed date (§3.3).
   - Declared crypto maintenance windows.
 - **Fetch source:** resolved exactly as `fetch-mt5-data --broker fxify --account demo` does.
   - `okmich_quant_core.env_loader.EnvLoader().load("fxify", "demo")` reads `.env.fxify.demo` from the folder named
@@ -127,6 +130,10 @@ Binance and IB adapters. P6 adds a second profile, audit-only, to prove the core
 - `expected_grid(symbol, start, end)` gives the expected 5m slots, each tagged OPEN, CLOSED_WEEKEND, CLOSED_BREAK,
   HOLIDAY, EARLY_CLOSE or MAINTENANCE.
 - Slots present in fewer than 90% of weeks are tagged THIN: no-tick bars are possible there.
+- A holiday window covers every observed absence, so a bar inside it is tolerated. Closures are the opposite: the
+  span closed on every observed date, measured from the bars, with any exception date listed in the profile's test.
+  `closure_windows(template, start, end)` and `BrokerProfile.closures(symbol, start, end)` return them as UTC
+  [start, end) windows for a consumer's trading schedule. The audit never reads them.
 
 ## 4. Detectors
 
@@ -407,7 +414,8 @@ Built: `types.py`, `clock.py`, `calendar.py`, `profile.py`, `registry.py`, `prof
 
 **FXPIG facts established in P1:**
 
-- **Clock eras** NY+7 / +9 (2024-06-05) / +6 (2026-08-30) / +7 (2026-10-29 20:45), confirmed per era.
+- **Clock eras** NY+7 / +9 (2024-06-05) / +6 (2026-08-30) / +7 (2026-10-29 20:45) / +15.5 (2026-11-20 21:45),
+  confirmed per era.
 - **Crypto clock changes:**
   - The crypto feed applies US DST at its own moment. Measured: 2024-03-10 06:40, 2024-11-02 04:45, 2025-11-01 20:00
     and 2026-03-08 07:00 raw. 2026-11-01 is unmeasured (Binance export ends 2026-10-06).
@@ -421,7 +429,15 @@ Built: `types.py`, `clock.py`, `calendar.py`, `profile.py`, `registry.py`, `prof
   - DE30 closes for Xetra holidays from 22:00 Berlin on the previous trading day to 00:15 UTC on the next, and stops
     at 22:00 Berlin on US short days.
   - HKG50 closes for HKEX holidays and weather closures from 03:00 HKT after the previous trading day to 09:15 HKT on
-    the next. On US short days it stops early (16:30 HKT to 17:00 NY), with no fixed time.
+    the next. On US short days it trades normally, except Memorial Day (closed after the HK day session) and a short
+    day on a Friday (the week ends at 14:00-16:00 NY).
+- **Closures measured 2023-05 → 2026-11** (`tests/ohlc_audit/test_fxpig_closures.py`):
+  - US-index CFDs and JPN225: early closes from 13:05 NY (CME 13:00 ET), the CME's extra days from 13:20.
+    Good Friday 2026 had a session to 09:15 NY for the jobs report.
+  - JPN225 traded through Jul 3 and 2025-01-09.
+  - Spot metals: no fixed early-close time on US holidays (13:00 to 16:50 NY); Dec 24 and Black Friday from 14:45.
+    Metals traded through the 2025-11-28 CME outage and 2025-01-09.
+  - DE30: traded through the CME outage; its Eurex-close stop moves inside 16:00-17:00 NY.
 - **Replay found by the lag-288 repeat scan:** raw 2026-09-08 16:20 -> 09-09 07:25. All 25 symbols replay bars from
   13.5 h earlier, 3,556 exact copies. The registry DROP covers 16:20 -> 10:00 and replaces the two shorter interleave
   windows. The 2026-11-11 audit list (and `vol_forecast_horse_race/check_corrupt_windows.py`) masked only the two

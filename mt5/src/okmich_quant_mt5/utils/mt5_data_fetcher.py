@@ -42,8 +42,11 @@ _PRICE_COLUMNS = ["open", "high", "low", "close"]
 _SEAM_BARS = 12
 # No broker server clock runs more than 14 h ahead of UTC, so this query end always covers the newest bar.
 _QUERY_END_MARGIN = timedelta(hours=14)
-# Every MT5 "Max bars in chart" preset is a multiple of this.
-_MAXBARS_PRESET_STEP = 5000
+# The finite MT5 "Max bars in chart" presets. A terminal whose setting was raised but not yet restarted cuts a fetch at
+# the old preset while reporting the new one.
+_MAXBARS_PRESETS = frozenset({5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000, 10_000_000})
+# Temporary files the downloader writes into the destination before renaming them into place; never read as data.
+_TEMP_PREFIX = ".partial-"
 # A live tick's server time sits within this many seconds of a whole quarter-hour offset from the host clock.
 _FRESH_TICK_RESIDUAL_S = 60
 
@@ -235,9 +238,10 @@ def _fetch_server_bars(symbol: str, timeframe: int, start: pd.Timestamp) -> pd.D
 def _check_bar_cap(bars: pd.DataFrame, start: pd.Timestamp, timeframe: int) -> Optional[str]:
     """A fetch cut by the terminal's 'Max bars in chart' returns the newest N bars and no error.
 
-    Refused when the count reaches the terminal's ``maxbars``, or when it is a multiple of every preset's step and the
-    first bar comes after the requested start: the terminal can return exactly 100,000 bars after the setting is
-    raised and before it is restarted, while already reporting the new ``maxbars``.
+    Refused when the count reaches the terminal's ``maxbars``, or when it equals one of the presets and the first bar
+    comes after the requested start: the terminal can return exactly 100,000 bars after the setting is raised and
+    before it is restarted, while already reporting the new ``maxbars``. A full history that starts after the
+    requested start (the server holds no older bars) passes unless its length is exactly a preset.
     """
     count = len(bars)
     info = mt5.terminal_info()
@@ -246,7 +250,7 @@ def _check_bar_cap(bars: pd.DataFrame, start: pd.Timestamp, timeframe: int) -> O
     hint = "set 'Max bars in chart' to Unlimited and restart the terminal"
     if maxbars and count >= maxbars:
         return f"the fetch returned {count} bars, the terminal's 'Max bars in chart' ({maxbars}): {hint}"
-    if count % _MAXBARS_PRESET_STEP == 0 and bars.index[0] > start + bar:
+    if count in _MAXBARS_PRESETS and bars.index[0] > start + bar:
         return (f"the fetch returned exactly {count} bars, starting at {bars.index[0]} instead of {start}: a terminal bar "
                 f"cap, not the start of the server's history. {hint}")
     return None
@@ -304,15 +308,14 @@ def _decode_label_from_ticks(symbols: list) -> Optional[timezone]:
 
 
 def _merge_dataframes(existing_df: pd.DataFrame, new_df: pd.DataFrame) -> pd.DataFrame:
-    """Merge existing and new data, keeping latest on duplicate timestamps.
+    """Merge existing and new data, keeping the new bar on a duplicate timestamp.
 
-    New data is appended after existing so that keep='last' prefers the
-    newer bar when timestamps collide (e.g., broker corrections).
-    Deduplication is on the index (timestamp), not row content.
+    Duplicates are resolved in append order (new after existing) before sorting, so a stored bar that was still forming
+    when it was saved is replaced by its completed version; a sort first would leave the order of equal stamps
+    undefined. Deduplication is on the index (timestamp), not row content.
     """
-    merged = pd.concat([existing_df, new_df]).sort_index()
-    merged = merged[~merged.index.duplicated(keep="last")]
-    return merged
+    merged = pd.concat([existing_df, new_df])
+    return merged[~merged.index.duplicated(keep="last")].sort_index()
 
 
 def _validate_post_merge(merged_df: pd.DataFrame, existing_df: Optional[pd.DataFrame], new_df: pd.DataFrame, symbol: str) -> Optional[str]:
@@ -353,6 +356,7 @@ class MT5MarketDataFetcher:
         self.metadata_handler = MetadataHandler(self.config.destination_path)
         self.data_storage = DataStorage(self.config.destination_path)
         self._new_file_label: Optional[tuple] = None  # (label,) once resolved for the run
+        self._hdf5_work: Optional[str] = None           # the run's copy of the HDF5 store, published at the end
         if initialize:
             self.initialize_mt5()
 
@@ -414,11 +418,11 @@ class MT5MarketDataFetcher:
     def _save_merged_atomically(self, merged_df: pd.DataFrame, symbol: str) -> None:
         """Write merged data to a temp file, then atomically replace the final file."""
         final_path = os.path.join(self.config.destination_path, f"{symbol}.parquet")
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".parquet", dir=self.config.destination_path)
+        temp_fd, temp_path = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=".parquet", dir=self.config.destination_path)
         try:
             os.close(temp_fd)
             merged_df.to_parquet(temp_path, compression="gzip")
-            shutil.move(temp_path, final_path)
+            os.replace(temp_path, final_path)                 # atomic on one volume, Windows included
             logger.info(f"Atomically saved {len(merged_df)} bars for {symbol} at {final_path}")
         except Exception:
             if os.path.exists(temp_path):
@@ -426,39 +430,37 @@ class MT5MarketDataFetcher:
             raise
 
     def _save_merged_hdf5(self, merged_df: pd.DataFrame, symbol: str) -> None:
-        """Save merged data to HDF5 with pre-validation via temp file.
-
-        Writes to a temporary HDF5 file first to verify serialization succeeds.
-        Only then writes to the real file, preserving the original on failure.
-        """
+        """Write the symbol into the run's working copy of the HDF5 store and verify it; the live store is untouched
+        until ``_publish_hdf5`` replaces it at the end of the run (one copy per run, not per symbol)."""
         hdf5_path = os.path.join(self.config.destination_path, "price_data.h5")
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".h5", dir=self.config.destination_path)
-        try:
+        if self._hdf5_work is None:
+            temp_fd, temp_path = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=".h5", dir=self.config.destination_path)
             os.close(temp_fd)
-            # Write to temp file to validate serialization before touching the real file
-            merged_df.to_hdf(temp_path, key=symbol, mode="w", format="table", data_columns=True)
-            # Verify the temp file is readable and has the expected row count
-            verify_df = pd.read_hdf(temp_path, key=symbol)
-            if len(verify_df) != len(merged_df):
-                raise IOError(
-                    f"HDF5 verification failed for {symbol}: wrote {len(merged_df)} rows "
-                    f"but read back {len(verify_df)}"
-                )
-        except Exception:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
-            raise
+            if os.path.exists(hdf5_path):
+                shutil.copy2(hdf5_path, temp_path)
+            else:
+                os.unlink(temp_path)                          # HDF5 creates the file on the first write
+            self._hdf5_work = temp_path
+        merged_df.to_hdf(self._hdf5_work, key=symbol, mode="a", format="table", data_columns=True)
+        verify_df = pd.read_hdf(self._hdf5_work, key=symbol)
+        if len(verify_df) != len(merged_df):
+            raise IOError(f"HDF5 verification failed for {symbol}: wrote {len(merged_df)} rows but read back "
+                          f"{len(verify_df)}")
+        logger.info(f"Wrote {len(merged_df)} bars for {symbol} into the run's copy of {hdf5_path}")
 
-        # Temp write succeeded — commit to real file
+    def _publish_hdf5(self) -> bool:
+        """Replace the live HDF5 store with the run's copy (atomic); False, with the copy removed, when it fails."""
+        if self._hdf5_work is None:
+            return True
+        work, self._hdf5_work = self._hdf5_work, None
         try:
-            merged_df.to_hdf(hdf5_path, key=symbol, mode="a", format="table", data_columns=True)
-            logger.info(f"Saved {len(merged_df)} bars for {symbol} to HDF5 at {hdf5_path}")
-        except Exception:
-            logger.error(f"Failed to write {symbol} to {hdf5_path}. Validated temp file preserved at {temp_path}")
-            raise
-        finally:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
+            os.replace(work, os.path.join(self.config.destination_path, "price_data.h5"))
+            return True
+        except OSError as exc:
+            logger.error(f"Could not publish the HDF5 store: {exc}; the live store is unchanged")
+            if os.path.exists(work):
+                os.unlink(work)
+            return False
 
     def _load_existing_data(self, symbol: str) -> Optional[pd.DataFrame]:
         """Load existing data file for a symbol, if it exists."""
@@ -467,7 +469,7 @@ class MT5MarketDataFetcher:
             if os.path.exists(file_path):
                 return pd.read_parquet(file_path)
         elif self.config.write_mode == WriteMode.HDF5:
-            hdf5_path = os.path.join(self.config.destination_path, "price_data.h5")
+            hdf5_path = self._hdf5_work or os.path.join(self.config.destination_path, "price_data.h5")
             if os.path.exists(hdf5_path):
                 try:
                     return pd.read_hdf(hdf5_path, key=symbol)
@@ -476,12 +478,20 @@ class MT5MarketDataFetcher:
         return None
 
     def _folder_labels(self) -> list:
-        """The tz label of every data file already in the destination (None for a naive index)."""
+        """The tz label of every data file already in the destination (None for a naive index).
+
+        The downloader's own temporary files are skipped, and so is a file that cannot be read (a temporary file a
+        killed run left behind under an older name, for one), with a warning.
+        """
         labels = []
         if self.config.write_mode == WriteMode.PARQUET:
             for name in sorted(os.listdir(self.config.destination_path)):
-                if name.endswith(".parquet"):
+                if not name.endswith(".parquet") or name.startswith(_TEMP_PREFIX):
+                    continue
+                try:
                     labels.append(pd.read_parquet(os.path.join(self.config.destination_path, name), columns=[]).index.tz)
+                except Exception as exc:
+                    logger.warning(f"Skipping {name} when reading the destination's tz labels: it cannot be read ({exc})")
         elif self.config.write_mode == WriteMode.HDF5:
             hdf5_path = os.path.join(self.config.destination_path, "price_data.h5")
             if os.path.exists(hdf5_path):
@@ -535,11 +545,13 @@ class MT5MarketDataFetcher:
            - a fetch cut by the terminal's 'Max bars in chart';
            - full download: the bar-count plausibility check;
            - incremental: the seam check, i.e. the refetched stored bars must come back at the same times with
-             identical prices.
+             identical prices, compared after ``post_process`` (the stored bars went through it when saved; it must be
+             deterministic and keep the rows).
         4. Label the new bars with the file's own tz label (digits unchanged), then merge (keep latest on duplicates).
         5. Post-merge validation (one datetime index, no data loss, no duplicates)
-        6. Atomic write to final location
-        7. Update metadata only after successful persist
+        6. Atomic write: Parquet, a temporary file renamed over the symbol's file; HDF5, every symbol into one copy of
+           the store per run, which replaces the live store at the end of the run.
+        7. Update metadata only after successful persist (HDF5: after the run's store is published)
         """
         if not self.config.validate():
             raise ValueError("Invalid configuration: Missing required fields.")
@@ -547,7 +559,9 @@ class MT5MarketDataFetcher:
         os.makedirs(self.config.destination_path, exist_ok=True)
         metadata = self.metadata_handler.read_metadata()
         results = {}
+        pending_metadata: Dict[str, Dict[str, Any]] = {}
         self._new_file_label = None
+        self._hdf5_work = None
 
         logger.info("Warming up MT5 for 10 seconds before ingestion")
         print("MT5 warmup: ", end="", flush=True)
@@ -589,12 +603,17 @@ class MT5MarketDataFetcher:
                     results[symbol] = False
                     continue
 
+                df = _attach_label(fetched, label, like=existing_df.index if existing_df is not None else None)
+                if post_process:
+                    df = post_process(df)
+
                 guard_error = _check_bar_cap(fetched, start, self.config.timeframe)
                 if guard_error is None and stored is None:
                     now = pd.Timestamp(datetime.now(timezone.utc).replace(tzinfo=None))
                     guard_error = _validate_download_plausibility(fetched, self.config.timeframe, start, now, symbol)
                 elif guard_error is None:
-                    seam_error = _check_seam(stored, fetched)
+                    # the stored bars went through post_process when they were saved: compare like with like
+                    seam_error = _check_seam(stored, df.set_axis(_server_clock(df.index)))
                     if seam_error is not None:
                         guard_error = (f"the fetch does not line up with the stored data ({seam_error}). Check the file "
                                        f"with okmich_quant_utils.ohlc_audit, or delete it to re-download in full")
@@ -602,10 +621,6 @@ class MT5MarketDataFetcher:
                     logger.error(f"Refusing {symbol}, nothing written: {guard_error}")
                     results[symbol] = False
                     continue
-
-                df = _attach_label(fetched, label, like=existing_df.index if existing_df is not None else None)
-                if post_process:
-                    df = post_process(df)
 
                 if existing_df is not None:
                     merged_df = _merge_dataframes(existing_df, df)
@@ -637,13 +652,23 @@ class MT5MarketDataFetcher:
                 sym_metadata["last_datetime"] = last_closed_dt
                 sym_metadata["last_update"] = datetime.now(tz=standard_tz)
                 sym_metadata["bars_count"] = len(merged_df)
-                self.metadata_handler.update_symbol_metadata(symbol, sym_metadata)
+                if self.config.write_mode == WriteMode.HDF5:
+                    pending_metadata[symbol] = sym_metadata           # written once the run's store is published
+                else:
+                    self.metadata_handler.update_symbol_metadata(symbol, sym_metadata)
 
                 logger.info(f"Successfully saved {len(merged_df)} total bars for {symbol}")
                 results[symbol] = True
 
             except Exception as e:
                 logger.error(f"Failed to fetch/save data for {symbol}: {e}", exc_info=True)
+                results[symbol] = False
+
+        if self._publish_hdf5():
+            for symbol, sym_metadata in pending_metadata.items():
+                self.metadata_handler.update_symbol_metadata(symbol, sym_metadata)
+        else:
+            for symbol in pending_metadata:
                 results[symbol] = False
 
         # Summary
