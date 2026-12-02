@@ -211,7 +211,10 @@ def fit_ridge(x: np.ndarray, y: np.ndarray, fit_rows: np.ndarray, cal_rows: np.n
               alphas: Mapping[Horizon, float] | None = None, min_rows: int = 1) -> RidgeModel:
     """The ridge per horizon on the finite fit rows (inputs and targets standardised there). ``alphas`` None tunes each
     horizon's α over ``ALPHAS`` by QLIKE on ``cal_rows`` after smearing; the model has no smear yet (``with_smear``).
-    ``PanelError`` with fewer than ``min_rows`` finite fit rows or a target without variation."""
+    ``PanelError`` with fewer than ``min_rows`` finite fit rows, a target without variation or without a finite
+    calibration row."""
+    if not np.isfinite(y[cal_rows]).any(axis=0).all():
+        raise PanelError("a ridge target has no finite calibration row (the smear and α need them)")
     ok = np.isfinite(x[fit_rows]).all(axis=1) & np.isfinite(y[fit_rows]).all(axis=1)
     xf, yf = x[fit_rows][ok], y[fit_rows][ok]
     if len(xf) < max(min_rows, xf.shape[1] + 1):

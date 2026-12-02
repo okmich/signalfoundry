@@ -42,7 +42,7 @@ design and its decisions are in the lab's promotion spec, `ideation/vol_forecast
   live does.
 - **Panels the ridge reads:** a ridge forecast needs the symbol's bars and the latest bars of the factor basket (the 8
   study symbols); a refit needs the 12 months before the anchor for the configured symbols, the basket and, for F2,
-  the pool.
+  the pool, and a first refit off the α cycle needs 12 months before the cycle's first anchor (see Ridge).
 
 ## Build stage
 
@@ -116,14 +116,19 @@ as well, because the bar that closes at an anchor is forecast by the earlier sta
   otherwise. A pool or basket symbol with 4 weeks of training bars or fewer is left out.
 - **Ridge (F2, F3).** One ridge per horizon on inputs standardised on the fit rows; training origins end a trading day
   before the anchor, the last 15% calibrate the smear (per symbol) and pick α from {0.1, 1, 10, 100, 1000} by QLIKE.
-  α is tuned at every third grid anchor (`retune_every`) and reused until the next; a run that starts mid-cycle tunes
-  again at the cycle's first anchor, so an anchor's α never depends on where the run started. A missing input counts as
+  α is tuned at every third grid anchor (`retune_every`) and reused until the next. Each model takes its α from the
+  first anchor of the cycle at which it was fitted; a run or live engine that starts mid-cycle refits the cycle's
+  earlier anchors to find them, so an anchor's α never depends on where the run started. Such a start therefore needs
+  panels and fetched release months reaching 12 months before the cycle's first anchor (up to 12 months and 8 weeks
+  before the anchor fitted), not only 12 months before it. A missing input counts as
   its fit mean. Inputs about the next bars use the trading schedule (live) or, in training and under
   `NextBars.PANEL`, the next kept rows.
 - **Fallback.** With `Fallback.AUTO` (default) a ridge horizon falls back to F1 when the release calendar does not
   reach past the next trading day or a month its inputs read was not fetched (`CalendarCoverageError`), when a basket
-  panel is missing (`PoolError`) or when the state holds no ridge model for the symbol; `model` then says
-  `har_seasonal` and `reason` why. `Fallback.RAISE` fails the symbol instead. A release month counts as fetched when the
+  panel is missing (`PoolError`) or when the state holds no ridge model of that kind for the symbol (an F3 gap leaves
+  the symbol's F2 horizons on F2); `model` then says `har_seasonal` and `reason` why. `Fallback.RAISE` fails the symbol
+  instead. In `walk_forward` under `Fallback.AUTO` a ridge refit that fails on the calendar or the pool is recorded in
+  the state and that window falls back to F1; `fit` always raises those errors. A release month counts as fetched when the
   ForexFactory file holds a row in it (that source is fetched a month per request); the five monthly releases alone
   would fail genuine months such as the 2025 US shutdown.
 - **Which state.** The forecast for bar t uses the state of the latest anchor at or before t, in live and walk-forward

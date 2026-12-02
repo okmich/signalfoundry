@@ -2,14 +2,19 @@
 causality, the state round trip, the calendar rules, the F1 fallback and the refit errors, the default config."""
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from okmich_quant_ml.volatility import (CalendarCoverageError, Fallback, ForecasterKind, HolidayDates, Horizon,
-                                        MarketCalendar, PoolError, ReleaseCalendar, VolConfig, VolEngine, VolState)
+from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, AssetClass, CalendarCoverageError, Fallback, ForecasterKind,
+                                        HolidayDates, Horizon, Instrument, MarketCalendar, PanelError, PoolError,
+                                        ReleaseCalendar, VolConfig, VolEngine, VolState, hourly_panel)
+from okmich_quant_ml.volatility import engine as engine_module
+from okmich_quant_ml.volatility.forecasters import fit_ridge
 
-from .conftest import NY, synthetic_releases
+from .conftest import NY, synthetic_five_minute, synthetic_releases
 
 START = pd.Timestamp("2025-03-03", tz=NY)
 ANCHOR = pd.Timestamp("2025-03-31", tz=NY).tz_convert("UTC")          # grid index 1: α reused from 2025-03-03
@@ -221,3 +226,109 @@ def test_the_default_config():
     outside = VolConfig.default(["EURUSD"], pool=("GBPUSD",))
     assert outside.forecaster["EURUSD"][Horizon.H1] is OWN
     assert config.digest() != VolConfig(symbols=config.symbols).digest()
+    assert not VolConfig.default(["EURUSD"], horizons=(Horizon.DAY,)).uses_ridge
+    with pytest.raises(ValueError, match="not among the horizons"):
+        VolConfig(symbols=("EURUSD",), horizons=(Horizon.H1,), forecaster={"EURUSD": {Horizon.H4: OWN}})
+    with pytest.raises(ValueError, match="no Instrument"):
+        VolConfig.default(["NOPE"])
+    with pytest.raises(ValueError, match="chooses the forecasters"):
+        VolConfig.default(["EURUSD"], forecaster={})
+
+
+# -- a third basket symbol, so one symbol's gap leaves the others a cross-asset input ------------------------------
+TRIO = ("EURUSD", "BTCUSDT", "GBPUSD")
+FIRST = START.tz_convert("UTC")
+
+
+def trio_config(fallback: Fallback = Fallback.AUTO) -> VolConfig:
+    return VolConfig(symbols=("EURUSD", "BTCUSDT"), pool=TRIO, basket=TRIO, fallback=fallback,
+                     forecaster={"EURUSD": {Horizon.H1: POOLED, Horizon.H4: POOLED},
+                                 "BTCUSDT": {Horizon.H1: OWN, Horizon.H4: OWN}})
+
+
+@pytest.fixture(scope="module")
+def trio(synthetic_panels):
+    """The three symbols, BTCUSDT from exactly 4 weeks before the grid anchor 2025-03-03: F1 but no F3 window there,
+    an F3 window from the next anchor on."""
+    gbp = hourly_panel(synthetic_five_minute("2024-01-01", "2025-07-01", seed=5), FXPIG_INSTRUMENTS["GBPUSD"])
+    btc = synthetic_panels["BTCUSDT"]
+    return {"EURUSD": synthetic_panels["EURUSD"], "GBPUSD": gbp,
+            "BTCUSDT": btc[btc.index >= FIRST - pd.Timedelta(days=28)]}
+
+
+def test_raise_fails_only_that_symbol_in_walk_forward(trio, synthetic_calendar):
+    wf = VolEngine(trio_config(Fallback.RAISE)).walk_forward(trio, START, START + pd.Timedelta(days=20),
+                                                             calendar=synthetic_calendar)
+    assert set(wf.forecasts.frame["symbol"]) == {"EURUSD"}
+    assert isinstance(wf.forecasts.failed["BTCUSDT"], PanelError) and "no F3 fit" in str(wf.forecasts.failed["BTCUSDT"])
+
+
+def test_alpha_of_a_symbol_first_fitted_mid_cycle_is_the_same_cold(trio, synthetic_calendar, monkeypatch):
+    """BTCUSDT's F3 is first fitted (and tuned) at grid anchor 1. Walk-forward reuses that α at anchor 2; a cold fit at
+    anchor 2 refits anchors 0 and 1 to find it, so it reuses it too instead of tuning at anchor 2."""
+    third = pd.Timestamp("2025-04-28", tz=NY).tz_convert("UTC")
+    wf = VolEngine(trio_config()).walk_forward(trio, START, third + pd.Timedelta(days=3), calendar=synthetic_calendar)
+    states = {st.anchor: st for st in wf.states}
+    assert "BTCUSDT" not in states[FIRST].own and "BTCUSDT" in states[ANCHOR].own
+    own_calls = []
+    real = engine_module.fit_ridge
+
+    def spy(x, y, fit_rows, cal_rows, columns, alphas=None, min_rows=1):
+        if len(columns) == 42:
+            own_calls.append(alphas is None)
+        return real(x, y, fit_rows, cal_rows, columns, alphas, min_rows)
+
+    monkeypatch.setattr(engine_module, "fit_ridge", spy)
+    cold = VolEngine(trio_config()).fit(trio, as_of=third, calendar=synthetic_calendar).state
+    assert own_calls == [True, False]                     # tuned at anchor 1 while searching, reused at anchor 2
+    assert cold.own["BTCUSDT"].alphas() == states[third].own["BTCUSDT"].alphas()
+    np.testing.assert_allclose(cold.own["BTCUSDT"].coef, states[third].own["BTCUSDT"].coef, rtol=1e-12)
+    np.testing.assert_allclose(cold.pooled.coef, states[third].pooled.coef, rtol=1e-12)
+
+
+def test_a_seed_refit_the_calendar_cannot_cover_does_not_stop_the_run(synthetic_panels, synthetic_calendar):
+    """The release file starts 12 months before the first anchor: every window refits, the seed refit 28 days earlier
+    cannot. AUTO records it and runs; RAISE stops."""
+    months = frozenset(pd.period_range("2024-03", "2026-12", freq="M"))
+    late = MarketCalendar(holidays=synthetic_calendar.holidays,
+                          releases=ReleaseCalendar(synthetic_calendar.releases.events, months))
+    wf = VolEngine(ridge_config()).walk_forward(synthetic_panels, START, START + pd.Timedelta(days=10), calendar=late)
+    frame = wf.forecasts.frame
+    assert not wf.forecasts.failed and (frame.loc[frame["horizon"] != "day", "model"] != "har_seasonal").all()
+    with pytest.raises(CalendarCoverageError):
+        VolEngine(ridge_config(Fallback.RAISE)).walk_forward(synthetic_panels, START, START + pd.Timedelta(days=10),
+                                                             calendar=late)
+
+
+def test_a_missing_f3_leaves_the_f2_horizons_on_f2(synthetic_panels, synthetic_calendar):
+    config = VolConfig(symbols=("EURUSD", "BTCUSDT"), pool=("EURUSD", "BTCUSDT"), basket=("EURUSD", "BTCUSDT"),
+                       forecaster={"EURUSD": {Horizon.H1: POOLED, Horizon.H4: OWN}})
+    state = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar).state
+    gap = dataclasses.replace(state, own={}, ridge_skipped={"EURUSD": "a test gap"})
+    frame = VolEngine(config, gap).forecast(synthetic_panels, at=pd.Timestamp("2025-04-15 08:30", tz="UTC"),
+                                            calendar=synthetic_calendar).frame.set_index(["symbol", "horizon"])
+    assert frame.loc[("EURUSD", "h1"), "model"] == "ridge_pooled" and frame.loc[("EURUSD", "h1"), "reason"] == ""
+    assert frame.loc[("EURUSD", "h4"), "model"] == "har_seasonal"
+    assert "a test gap" in frame.loc[("EURUSD", "h4"), "reason"]
+
+
+def test_a_symbol_key_other_than_the_instrument_name(synthetic_panels, synthetic_calendar):
+    instruments = {"EURUSD.r": Instrument("EURUSD", AssetClass.FX, 1e-5), "BTCUSDT": FXPIG_INSTRUMENTS["BTCUSDT"]}
+    names = ("EURUSD.r", "BTCUSDT")
+    config = VolConfig(symbols=names, instruments=instruments, pool=names, basket=names,
+                       forecaster={"EURUSD.r": {Horizon.H1: OWN}, "BTCUSDT": {Horizon.H1: POOLED}})
+    panels = {"EURUSD.r": synthetic_panels["EURUSD"], "BTCUSDT": synthetic_panels["BTCUSDT"]}
+    engine = VolEngine(config).fit(panels, as_of=ANCHOR, calendar=synthetic_calendar)
+    frame = engine.forecast(panels, at=pd.Timestamp("2025-04-15 08:30", tz="UTC"), calendar=synthetic_calendar).frame
+    h1 = frame[frame["horizon"] == "h1"].set_index("symbol")["model"]
+    assert h1["EURUSD.r"] == "ridge_own" and h1["BTCUSDT"] == "ridge_pooled"
+
+
+def test_alpha_tuning_needs_finite_calibration_targets():
+    rng = np.random.default_rng(0)
+    x, y = rng.standard_normal((300, 4)), rng.standard_normal((300, 3))
+    fit_rows, cal_rows = np.arange(0, 240), np.arange(250, 300)
+    fit_ridge(x, y, fit_rows, cal_rows, ("a", "b", "c", "d"))
+    y[cal_rows, 2] = np.nan
+    with pytest.raises(PanelError, match="no finite calibration row"):
+        fit_ridge(x, y, fit_rows, cal_rows, ("a", "b", "c", "d"))
