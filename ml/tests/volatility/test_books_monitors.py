@@ -249,6 +249,12 @@ def test_monitors_pause_the_ridge_and_clear_on_a_newer_states_evidence(synthetic
                              forecasts=unscored).paused) == {"EURUSD", "BTCUSDT"}
 
 
+def _positions(decisions: pd.DataFrame) -> pd.DataFrame:
+    """Every decision row confirmed as filled at its issuance: the weight held from then on (``next_w``)."""
+    return pd.DataFrame({"symbol": decisions["symbol"].to_numpy(), "w": decisions["next_w"].to_numpy(),
+                         "effective_at": decisions["issued_at"].to_numpy()})
+
+
 def test_the_monitor_reads_the_rows_the_live_system_kept(synthetic_panels, synthetic_calendar):
     config = ridge_config()
     engine = VolEngine(config).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
@@ -257,13 +263,29 @@ def test_the_monitor_reads_the_rows_the_live_system_kept(synthetic_panels, synth
     decisions = pd.concat([engine.target(synthetic_panels, {}, at=t, calendar=synthetic_calendar).frame
                            for t in times])
     report = engine.monitor(synthetic_panels, at=times[-1] + pd.Timedelta(hours=2), calendar=synthetic_calendar,
-                            forecasts=forecasts, decisions=decisions)
+                            forecasts=forecasts, positions=_positions(decisions))
     ridge = report.flags.query("monitor == 'ridge_still_earning'")
     assert np.isfinite(ridge["value"]).all() and (ridge["action"] == str(Action.WAIT)).all()   # 3 weeks of rows
     assert (report.flags.query("monitor == 'book_on_target'")["action"] == str(Action.WAIT)).all()
     with pytest.raises(ValueError, match="state_anchor"):
         engine.monitor(synthetic_panels, at=times[-1], calendar=synthetic_calendar,
                        forecasts=forecasts.drop(columns=["state_anchor"]))
+    with pytest.raises(ValueError, match="effective_at"):
+        engine.monitor(synthetic_panels, at=times[-1], positions=_positions(decisions).drop(columns=["effective_at"]))
+
+
+def test_the_ridge_monitor_reads_only_the_rows_issued_by_its_time(synthetic_panels, synthetic_calendar, ridge_rows_wf):
+    """The same bars issued again an hour after the monitor's time, with a ridge ten times F1's: not known at that
+    time, so the report is unchanged (else the latest issue of each bar would replace the one in hand)."""
+    engine = VolEngine(ridge_config()).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
+    at = pd.Timestamp("2025-04-20 12:00", tz="UTC")
+    rows = ridge_rows_wf[ridge_rows_wf["issued_at"] <= at]
+    later = rows.assign(issued_at=at + H, variance_ridge=10 * rows["variance_f1"])
+    base = engine.monitor(synthetic_panels, at=at, calendar=synthetic_calendar, forecasts=rows)
+    both = engine.monitor(synthetic_panels, at=at, calendar=synthetic_calendar, forecasts=pd.concat([rows, later]))
+    pd.testing.assert_frame_equal(base.flags, both.flags)
+    assert np.isfinite(base.flags.query("monitor == 'ridge_still_earning'")["value"]).all()
+    assert both.paused == base.paused
 
 
 # -- the weekly yardstick, the monitors' history, pauses, the replay, errors and σ*² carrying ------------------------
@@ -282,23 +304,59 @@ def test_weeks_before_the_first_position_are_not_scored(synthetic_panels):
 
 
 def test_the_book_monitor_scores_only_the_logged_weeks(synthetic_panels, books_wf):
-    """Three weeks of kept decisions are not yet four scored weeks (the monitor waits); eight weeks score from the
-    first kept decision on."""
+    """Three weeks of confirmed positions are not yet four scored weeks (the monitor waits); eight weeks score from
+    the first position on, exactly the walk-forward book's weeks."""
     engine = VolEngine(books_config()).fit(synthetic_panels, as_of=START.tz_convert("UTC"))
     engine = engine.fit(synthetic_panels, as_of=ANCHOR)
     at = pd.Timestamp("2025-04-20 12:00", tz="UTC")
     d = books_wf.decisions
-    three = d[(d["bar"] >= at - pd.Timedelta(weeks=3)) & (d["bar"] < at)]
-    book = engine.monitor(synthetic_panels, at=at, decisions=three).flags.query("monitor == 'book_on_target'")
+    three = _positions(d[(d["bar"] >= at - pd.Timedelta(weeks=3)) & (d["bar"] < at)])
+    book = engine.monitor(synthetic_panels, at=at, positions=three).flags.query("monitor == 'book_on_target'")
     assert len(book) == 2 and (book["action"] == str(Action.WAIT)).all() and book["value"].isna().all()
     eight = d[(d["bar"] >= at - pd.Timedelta(weeks=8)) & (d["bar"] < at)]
     closed = {s: p[p.index <= at - H] for s, p in synthetic_panels.items()}
-    weeks = engine._decisions_weekly(closed, eight, at - pd.Timedelta(weeks=13), at)
+    weeks = engine._positions_weekly(closed, _positions(eight), at - pd.Timedelta(weeks=13))
     first = eight.groupby("symbol")["bar"].min()
+    wf_weeks = books_wf.weekly.set_index(["symbol", "week"])
     for s, wk in weeks.groupby("symbol"):
         assert 5 <= len(wk) <= 8 and (wk.index >= first[s]).all() and (wk["q"] > 0).all()
-    book = engine.monitor(synthetic_panels, at=at, decisions=eight).flags.query("monitor == 'book_on_target'")
+        np.testing.assert_allclose(wk["var"].iloc[1:], wf_weeks.loc[s].loc[wk.index[1:], "var"], rtol=1e-12)
+    book = engine.monitor(synthetic_panels, at=at, positions=_positions(eight)).flags.query(
+        "monitor == 'book_on_target'")
     assert np.isfinite(book["value"]).all() and (book["action"] != str(Action.WAIT)).all()
+
+
+def test_the_book_monitor_scores_the_positions_actually_held(synthetic_panels, books_wf):
+    """Fills at half the instructed weights halve q; a position effective after the monitor's time is not counted;
+    a fill holds from the first bar not yet closed when it took effect."""
+    engine = VolEngine(books_config()).fit(synthetic_panels, as_of=START.tz_convert("UTC"))
+    engine = engine.fit(synthetic_panels, as_of=ANCHOR)
+    at = pd.Timestamp("2025-04-20 12:00", tz="UTC")
+    d = books_wf.decisions
+    held = _positions(d[(d["bar"] >= at - pd.Timedelta(weeks=8)) & (d["bar"] < at)])
+
+    def q(rows: pd.DataFrame) -> pd.Series:
+        flags = engine.monitor(synthetic_panels, at=at, positions=rows).flags
+        return flags.query("monitor == 'book_on_target'").set_index("symbol")["value"]
+
+    full = q(held)
+    np.testing.assert_allclose(q(held.assign(w=held["w"] / 2)), full / 2, rtol=1e-12)
+    pd.testing.assert_series_equal(q(pd.concat([held, held.assign(w=3.0, effective_at=at + pd.Timedelta(minutes=1))])),
+                                   full)
+    closed = {s: p[p.index <= at - H] for s, p in synthetic_panels.items()}
+    btc = closed["BTCUSDT"]
+    close = pd.Timestamp("2025-04-08 10:00", tz=NY).tz_convert("UTC")              # the 09:00 bar's close
+
+    def week_var(when: pd.Timestamp) -> pd.Series:
+        rows = pd.DataFrame({"symbol": "BTCUSDT", "w": [1.0, 2.0], "effective_at": [at - pd.Timedelta(weeks=12), when]})
+        return engine._positions_weekly(closed, rows, at - pd.Timedelta(weeks=13))["var"]
+
+    on_time = week_var(close + pd.Timedelta(seconds=1))
+    pd.testing.assert_series_equal(week_var(close + pd.Timedelta(minutes=59)), on_time)   # inside the bar: that bar
+    diff = on_time - week_var(close + pd.Timedelta(minutes=61))                           # the bar after it
+    k = btc.index.get_loc(close)
+    assert (diff != 0).sum() == 1
+    assert diff.max() == pytest.approx(3 * (btc["rv"].iloc[k] + btc["hole_var"].iloc[k]), rel=1e-12)
 
 
 def test_the_ridge_monitor_waits_for_thirteen_weeks_of_scored_forecasts(synthetic_panels, synthetic_calendar,

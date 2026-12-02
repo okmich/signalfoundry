@@ -179,6 +179,9 @@ def session_state(ny_hour: np.ndarray, day: np.ndarray, values: np.ndarray, nxt_
     if not n:
         return np.zeros((0, 3))
     day_num = _day_number(day)
+    missing_day = day_num == np.iinfo(np.int64).min                      # NaT: the row reads as a missing value
+    if missing_day.any():
+        values = np.where(missing_day, np.nan, np.asarray(values, dtype=np.float64))
     key = day_num * 4 + _bucket_code(ny_hour)          # (trading day, bucket), increasing through time
     starts = np.r_[True, key[1:] != key[:-1]]
     instance = np.cumsum(starts) - 1

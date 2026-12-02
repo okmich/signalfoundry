@@ -8,9 +8,10 @@
   13-week ratio is back at or under the threshold and the forecasts of states newer than the pause count in at least
   4 weeks with a QLIKE no worse than F1's over them: evidence from the new model, on the window the threshold was
   calibrated for. Short of that history the monitor waits.
-- **Book on target:** the rolling 4-week median of the weekly risk ratio q, over the weeks the book held a position
-  from their start. Outside the class band (fx 0.831-1.059, index 0.794-1.095, metal 0.857-1.115, crypto
-  0.859-1.045) it flags: check the feed and the clock before the model. With fewer than 4 such weeks it waits.
+- **Book on target:** the rolling 4-week median of the weekly risk ratio q of the positions actually held (the
+  confirmed fills, not the instructions), over the weeks the book held a position from their start. Outside the class
+  band (fx 0.831-1.059, index 0.794-1.095, metal 0.857-1.115, crypto 0.859-1.045) it flags: check the fills, the feed
+  and the clock before the model. With fewer than 4 such weeks it waits.
 - **State freshness:** the last refit older than 35 days flags; older than two refit periods raises
   ``StaleStateError``.
 
@@ -19,8 +20,11 @@ FXPIG symbols (11 FX, 5 indices, silver) and, for crypto, on BTC and ETH: the ri
 13-week window's ratio pooled per class, the book's as the 5th-95th percentiles of the 4-week median q of the daily
 book (V1). The metal values rest on silver alone.
 
-The monitors read the forecast and decision rows the live system kept and passes in; where it keeps them is its own
-business.
+The monitors read the forecast rows and the confirmed position changes the live system kept and passes in, as they
+stood at the monitor's time (rows issued, positions effective by then); where it keeps them is its own business. A
+forecast issued late still counts: its inputs are fixed at its bar, the ridge and F1 in a pair read the same ones, and
+the thresholds were measured on every bar. Whether to act on a late row is an execution question, not evidence about
+the model.
 """
 from __future__ import annotations
 

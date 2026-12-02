@@ -68,7 +68,7 @@ from okmich_quant_ml.volatility.books import (WEEK, BookConfig, BookKind, BookTa
 from okmich_quant_ml.volatility.calendar import NO_CALENDAR, HolidayDates, MarketCalendar, ReleaseCalendar
 from okmich_quant_ml.volatility.clock import HOUR_CLOCK
 from okmich_quant_ml.volatility.errors import (CalendarCoverageError, PanelError, PoolError, StaleDataError,
-                                               StaleStateError, StateMismatchError, VolError)
+                                               StaleStateError, StateMismatchError, StateVersionError, VolError)
 from okmich_quant_ml.volatility.forecasters import (MIN_TRAIN_WEEKS, RIDGE_HORIZONS, Horizon, RidgeModel, RidgePrep,
                                                     SymbolFit, calibration, fit_ridge, fit_ridge_prep,
                                                     fit_symbol, forward_sum, har_features, predict_linear,
@@ -293,7 +293,8 @@ class BookDecision:
 
 @dataclass(frozen=True)
 class WalkForward:
-    """``book``: per symbol and bar, the weight held, P&L, variance (rv + gap², split at each fill), cost and |Δw|;
+    """``book``: per symbol and bar, the weight held, P&L, variance (rv + gap² + hole_var, split at each fill), cost and
+    |Δw|;
     ``weekly``: per symbol and week, realised variance, q, tracking loss, P&L, cost, net and turnover; ``decisions``:
     every decision or check, in the columns of ``BookDecision`` (``issued_at`` is the bar's close)."""
 
@@ -455,7 +456,7 @@ def _measure_targets(gap: pd.DataFrame, inst: Instrument, book: BookConfig, at: 
 
 PANEL_COLUMNS = ("rv", "dst", "ny_hour", "weekday", "week_open", "day")      # what F1 and the profile read
 PROFILE_CLOCK = ("dst", "ny_hour", "weekday", "week_open")
-BOOK_PANEL_COLUMNS = ("open", "close", "ret", "gap")                          # and the books (the gap panel, P&L)
+BOOK_PANEL_COLUMNS = ("open", "close", "ret", "gap", "hole_var")              # and the books (the gap panel, P&L)
 
 
 def _panel_problem(panel: pd.DataFrame | None, ridge: bool, book: bool = False) -> str | None:
@@ -1132,7 +1133,8 @@ class VolEngine:
         bad = frame["horizon"][~np.isfinite(frame["variance"])].tolist()
         if bad:
             raise PanelError(f"{s}: the forecast for the bar at {bar} is not finite at {bad}: the inputs need a week "
-                             f"of bars before the bar ({p - 1} here) and the schedule the bars of the horizon after it")
+                             f"of bars before the bar ({p - 1} here) with valid values (rv, the clock fields) and the "
+                             f"schedule the bars of the horizon after it")
         return frame
 
     @property
@@ -1432,8 +1434,9 @@ class VolEngine:
         target), never into the reopen hours where they are skipped. ``last_decision`` (the live system's, kept in
         memory: symbol -> the ``decision_bar`` of the last V1 trade it executed) turns on the catch-up: when a later
         decision bar has passed without a trade (a failed or late call), V1 trades now to the weight that bar's own
-        forecast gives, as walk-forward does at that bar; a symbol missing from it has acted on none. Without it a
-        decision happens only while its bar is the latest closed one.
+        forecast gives, as walk-forward does at that bar; a symbol missing from it has acted on none. A decision bar it
+        already holds is never traded again, so a repeated call in the same hour returns ``trade`` False. Without it a
+        decision happens while its bar is the latest closed one, at every call in that hour.
 
         Rows: ``target_w`` the rule's weight from ``decision_bar``'s forecast, ``held_w`` the weight held before (as
         passed), ``next_w`` the weight to hold from the next bar, ``trade``, ``issued_at`` (= ``at``). A symbol that
@@ -1506,10 +1509,13 @@ class VolEngine:
         if book.kind is BookKind.DAILY:
             decisions = decision_rows(idx[:p], inst, book.cadence, idx[0])
             d = int(decisions[-1]) if len(decisions) else None          # the latest decision bar at or before bar
-            if d == p - 1:
+            acted = (d is not None and last_decision is not None and s in last_decision
+                     and idx[d] <= to_utc(pd.Timestamp(last_decision[s])))
+            if acted:
+                trade, reason = False, f"the decision at {idx[d]} was already executed"
+            elif d == p - 1:
                 trade = True
-            elif (d is not None and last_decision is not None
-                  and (s not in last_decision or idx[d] > to_utc(pd.Timestamp(last_decision[s])))):
+            elif d is not None and last_decision is not None:          # a later decision bar passed without a trade
                 if self._active(idx[d]) is None:
                     trade, reason = False, f"the missed decision at {idx[d]} has no held state live for it"
                 else:
@@ -1525,7 +1531,8 @@ class VolEngine:
         f, m, r = self._span_block(s, state_row, panels, gap, calendar, row, row + 1, NextBars.SCHEDULE, grid, cross,
                                    live=True)
         if not np.isfinite(f[0]) or f[0] <= 0:
-            raise PanelError(f"{s}: the span forecast for the bar at {idx[row]} is not finite (too little history)")
+            raise PanelError(f"{s}: the span forecast for the bar at {idx[row]} is not finite (too little history, or "
+                             f"a missing or bad value in the rows it reads)")
         if s not in state_row.targets:
             raise PanelError(f"{s}: the state anchored at {state_row.anchor} holds no book target")
         tv = state_row.targets[s].variance[book.cadence]
@@ -1553,15 +1560,19 @@ class VolEngine:
 
     def monitor(self, panels: Mapping[str, pd.DataFrame], at: pd.Timestamp | None = None,
                 calendar: MarketCalendar | None = None, forecasts: pd.DataFrame | None = None,
-                decisions: pd.DataFrame | None = None) -> MonitorReport:
+                positions: pd.DataFrame | None = None) -> MonitorReport:
         """The three monitors at ``at`` (default: the system clock) over the last 13 weeks (``monitors.py``).
 
-        ``forecasts`` and ``decisions``: the rows of earlier ``forecast`` and ``target`` results the live system kept
-        (``VolForecast.frame``, ``BookDecision.frame``, concatenated); without them, a replay of those weeks (refitted,
-        the book sized with the held states' σ*²). Only outcomes closed by ``at`` are scored. A tripped ridge monitor
-        pauses the symbol's ridge (``Fallback.AUTO``; ``Fallback.RAISE`` only flags) until it clears; ``apply`` puts
-        the report's pauses into the engine. A monitor without enough scored history reports ``Action.WAIT`` and leaves
-        a pause as it is. Raises ``StaleStateError`` past two refit periods."""
+        ``forecasts``: the rows of earlier ``forecast`` results the live system kept (``VolForecast.frame``,
+        concatenated). ``positions``: the book's confirmed position changes, one row each (``symbol``, ``w`` the weight
+        held from then on, ``effective_at`` when it took effect), whoever made them; the book monitor scores the risk
+        actually carried, not the instructions of ``target``. Without both, a replay of those weeks (refitted, the book
+        sized with the held states' σ*²). Only what the live system had by ``at`` counts: forecast rows issued and
+        positions effective by then, scored on outcomes closed by then. A forecast issued late still counts: its
+        inputs are fixed at its bar, so its outcome is never among them. A tripped ridge monitor pauses the symbol's
+        ridge (``Fallback.AUTO``; ``Fallback.RAISE`` only flags) until it clears; ``apply`` puts the report's pauses
+        into the engine. A monitor without enough scored history reports ``Action.WAIT`` and leaves a pause as it is.
+        Raises ``StaleStateError`` past two refit periods."""
         if self.state is None:
             raise VolError("fit or load a state first")
         cfg = self.config
@@ -1573,13 +1584,15 @@ class VolEngine:
                                   f"{cfg.max_state_age.days} days)")
         start = at - RIDGE_WINDOW
         closed = {s: p[p.index <= at - HOUR] if _panel_problem(p, False) is None else p for s, p in panels.items()}
-        if forecasts is None and decisions is None:
+        if forecasts is None and positions is None:
             replay = self._walk(closed, start, at, None, calendar, _carried_targets(self.state, self.previous))
             forecasts, weekly_frames = replay.forecasts.frame, replay.weekly
         else:
-            forecasts = _rows_with(forecasts, FORECAST_KEY_COLUMNS, "forecasts")
-            weekly_frames = self._decisions_weekly(closed, _rows_with(decisions, DECISION_KEY_COLUMNS, "decisions"),
-                                                   start, at)
+            forecasts = _known_by(_rows_with(forecasts, FORECAST_KEY_COLUMNS, "forecasts", FORECASTS_HINT),
+                                  "issued_at", at)
+            positions = _known_by(_rows_with(positions, POSITION_COLUMNS, "positions", POSITIONS_HINT),
+                                  "effective_at", at)
+            weekly_frames = self._positions_weekly(closed, positions, start)
         rows, paused = [], dict(self.paused)
         for s in cfg.symbols:
             inst = cfg.instruments[s]
@@ -1634,25 +1647,30 @@ class VolEngine:
         engine._unsaved, engine.paused = self._unsaved, report.paused
         return engine
 
-    def _decisions_weekly(self, panels: Mapping[str, pd.DataFrame], decisions: pd.DataFrame, start: pd.Timestamp,
-                          at: pd.Timestamp) -> pd.DataFrame:
-        """The weekly yardstick of the given book decisions: the weights they set (``next_w``) simulated on the panels
-        of bars closed by ``at``, sized against the held state's weekly σ*²."""
+    def _positions_weekly(self, panels: Mapping[str, pd.DataFrame], positions: pd.DataFrame,
+                          start: pd.Timestamp) -> pd.DataFrame:
+        """The weekly yardstick of the confirmed positions, simulated on the panels of closed bars and sized against
+        the held state's weekly σ*². A weight is held from the first bar not yet closed when it took effect: a change
+        just after a bar's close fills where the next bar starts, as walk-forward's do; one inside a bar holds that
+        whole bar at the new weight; one during a closure fills at the reopen. Several changes before one bar: the
+        last holds. A change before the panel's first close holds from its second bar."""
         cfg = self.config
         out = []
         for s, book in cfg.book.items():
             panel = panels.get(s)
-            if (decisions.empty or panel is None or _panel_problem(panel, False, book=True) is not None
+            if (positions.empty or panel is None or _panel_problem(panel, False, book=True) is not None
                     or self.state is None or s not in self.state.targets):
                 continue
-            mine = decisions[decisions["symbol"] == s].sort_values("issued_at", kind="stable")
-            mine = mine.drop_duplicates("bar", keep="last")
+            mine = positions[positions["symbol"] == s]
             if mine.empty:
                 continue
+            effective = to_utc(pd.DatetimeIndex(mine["effective_at"]))
+            order = np.argsort(effective.asi8, kind="stable")
+            fill = panel.index.searchsorted(effective[order] - HOUR, side="right")   # the first bar not closed by then
+            rows = np.maximum(fill - 1, 0)                     # simulate sets a weight at the close before its fill
+            last = np.r_[rows[1:] != rows[:-1], True]
             inst = cfg.instruments[s]
-            rows = panel.index.get_indexer(pd.DatetimeIndex(mine["bar"]))
-            keep = rows >= 0
-            path = simulate(panel, rows[keep], mine["next_w"].to_numpy(dtype=np.float64)[keep],
+            path = simulate(panel, rows[last], mine["w"].to_numpy(dtype=np.float64)[order][last],
                             cost_rate(panel, inst, book.spread))
             week_rows = decision_rows(panel.index, inst, Cadence.WEEKLY, start)
             out.append(weekly(path, week_rows, self.state.targets[s].variance[Cadence.WEEKLY]).assign(symbol=s))
@@ -1674,15 +1692,20 @@ class VolEngine:
     @classmethod
     def load(cls, config: VolConfig, directory: Path) -> "VolEngine":
         """The engine with the latest complete snapshot under ``directory`` and, when it was fitted under the same
-        config, the one before it. Raises ``StateMismatchError`` when the latest does not belong to ``config``. A
-        version a concurrent save removed between listing and reading is listed again."""
+        config and schema, the one before it (a previous snapshot of an older schema, left by an upgrade, is not held:
+        check ``previous`` after an upgrade). Raises ``StateMismatchError`` when the latest does not belong to
+        ``config`` and ``StateVersionError`` when its schema is not this code's. A version a concurrent save removed
+        between listing and reading is listed again."""
         for attempt in range(LOAD_ATTEMPTS):
             paths = saved_states(directory)
             if not paths:
                 raise VolError(f"no saved state under {directory}")
             try:
                 state = VolState.load(paths[-1])
-                previous = VolState.load(paths[-2]) if len(paths) > 1 else None
+                try:
+                    previous = VolState.load(paths[-2]) if len(paths) > 1 else None
+                except StateVersionError:                   # an older schema: not usable as the previous state
+                    previous = None
                 break
             except (FileNotFoundError, PermissionError):      # a concurrent save superseded the version picked
                 if attempt == LOAD_ATTEMPTS - 1:
@@ -1734,17 +1757,26 @@ def _read_paused(directory: Path) -> Mapping[str, pd.Timestamp]:
 
 FORECAST_KEY_COLUMNS = ("symbol", "bar", "horizon", "next_bar", "variance_f1", "variance_ridge", "state_anchor",
                         "issued_at")
-DECISION_KEY_COLUMNS = ("symbol", "bar", "next_w", "issued_at")
+POSITION_COLUMNS = ("symbol", "w", "effective_at")
+FORECASTS_HINT = "pass the frames of forecast() results"
+POSITIONS_HINT = "one row per confirmed position change: symbol, w held from then on, effective_at"
 
 
-def _rows_with(rows: pd.DataFrame | None, columns: tuple[str, ...], name: str) -> pd.DataFrame:
+def _rows_with(rows: pd.DataFrame | None, columns: tuple[str, ...], name: str, hint: str) -> pd.DataFrame:
     """The caller's rows (an empty frame for None), checked for the columns the monitor reads."""
     if rows is None or rows.empty:
         return pd.DataFrame(columns=list(columns))
     missing = [c for c in columns if c not in rows.columns]
     if missing:
-        raise ValueError(f"the {name} rows lack {missing} (pass the frames of forecast() and target() results)")
+        raise ValueError(f"the {name} rows lack {missing} ({hint})")
     return rows
+
+
+def _known_by(rows: pd.DataFrame, column: str, at: pd.Timestamp) -> pd.DataFrame:
+    """The rows whose ``column`` time (naive: UTC) is at or before ``at``: what the live system had by then."""
+    if rows.empty:
+        return rows
+    return rows[to_utc(pd.DatetimeIndex(rows[column])) <= at]
 
 
 def _next_rv(panel: pd.DataFrame | None, rows: pd.DataFrame) -> np.ndarray:

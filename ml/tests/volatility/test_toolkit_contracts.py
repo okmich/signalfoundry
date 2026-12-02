@@ -1,16 +1,22 @@
-"""Live and accounting contracts: the missed-decision catch-up, issuance times, the book accounting across a reopen,
-the scheduled decision count, closed outcomes only, weekly decision bars from the whole week, bad values scoped to
-what reads them, the one ridge cutoff with fit-side preprocessing, the basket read by rows, an unusable smear falling
-back, malformed inputs, sparse finer bars, unknown costs and the α recovery rule."""
+"""Live and accounting contracts: the missed-decision catch-up and no second trade on an executed decision, issuance
+times, the book accounting across a reopen and across a missing bar inside an hour, the scheduled decision count,
+closed outcomes only, weekly decision bars from the whole week, bad values (rv, the clock fields) scoped to what reads
+them, the one ridge cutoff with fit-side preprocessing, the basket read by rows, an unusable smear falling back,
+malformed inputs, sparse finer bars and a declared bar size, unknown costs, the α recovery rule and a schema
+upgrade's state folder."""
 from __future__ import annotations
+
+import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from okmich_quant_ml.volatility import (FXPIG_INSTRUMENTS, BookConfig, BookKind, Cadence, HolidayDates, MarketCalendar,
-                                        PanelError, ReleaseCalendar, SpanForecaster, TargetMode, VolConfig, VolEngine,
-                                        hourly_panel)
+                                        PanelError, ReleaseCalendar, SpanForecaster, StateMismatchError,
+                                        StateVersionError, TargetMode, VolConfig, VolEngine, hourly_panel,
+                                        hourly_panels, saved_states)
 from okmich_quant_ml.volatility.books import simulate, span_sum, span_window, weekly, with_gap
 from okmich_quant_ml.volatility.forecasters import fit_ridge_prep, ridge_cutoff
 from okmich_quant_ml.volatility.inputs import ridge_rows
@@ -77,6 +83,24 @@ def test_a_missed_weekly_decision_is_caught_up(synthetic_panels):
     assert row.loc["BTCUSDT", "target_w"] == pytest.approx(want["target_w"], rel=1e-12)
 
 
+def test_a_decision_already_executed_is_not_traded_again_in_its_hour(synthetic_panels):
+    """A second call a minute after the first, with the executed decision bar acknowledged: no trade, the weight held
+    stays; without ``last_decision`` every call in the decision hour trades (the instruction is a weight)."""
+    engine = _engine(books_config(), synthetic_panels, START.tz_convert("UTC"), ANCHOR)
+    nine = pd.Timestamp("2025-04-15 09:00", tz=NY).tz_convert("UTC")
+    first = nine + H + pd.Timedelta(seconds=30)
+    row = engine.target(synthetic_panels, {"BTCUSDT": 0.5}, at=first,
+                        last_decision={"BTCUSDT": nine - pd.Timedelta(days=1)}).frame.set_index("symbol").loc["BTCUSDT"]
+    assert row["trade"] and row["decision_bar"] == nine
+    again = first + pd.Timedelta(minutes=1)
+    repeat = engine.target(synthetic_panels, {"BTCUSDT": row["next_w"]}, at=again,
+                           last_decision={"BTCUSDT": nine}).frame.set_index("symbol").loc["BTCUSDT"]
+    assert not repeat["trade"] and repeat["next_w"] == row["next_w"] and "already executed" in repeat["reason"]
+    assert repeat["target_w"] == row["target_w"] and repeat["decision_bar"] == nine
+    plain = engine.target(synthetic_panels, {"BTCUSDT": 0.5}, at=again).frame.set_index("symbol").loc["BTCUSDT"]
+    assert plain["trade"]
+
+
 # -- issuance time next to the information time ---------------------------------------------------------------------
 def test_live_rows_carry_their_issuance_time(synthetic_panels, daily_wf):
     engine = _engine(books_config(), synthetic_panels, ANCHOR)
@@ -123,7 +147,8 @@ def test_a_rebalance_into_a_reopen_and_in_a_continuous_session():
     g = np.log(1.10)
     panel = pd.DataFrame({"ret": [np.nan, 0.01, -0.02, g + 0.003, 0.004, -0.001],
                           "gap": [np.nan, 0.0, 0.0, g, 0.0, 0.0],
-                          "rv": [1e-6, 2e-6, 3e-6, 4e-6, 5e-6, 6e-6], "close": 1.0, "spread": 2.0}, index=idx)
+                          "rv": [1e-6, 2e-6, 3e-6, 4e-6, 5e-6, 6e-6], "hole_var": 0.0, "close": 1.0, "spread": 2.0},
+                         index=idx)
     rate = np.full(6, 1e-4)
     path = simulate(panel, np.array([0, 2]), np.array([0.5, 2.0]), rate)       # row 2's decision fills at the reopen
     assert path["pnl"].iloc[3] == pytest.approx(0.5 * g + 2.0 * 0.003, rel=1e-14)
@@ -135,6 +160,28 @@ def test_a_rebalance_into_a_reopen_and_in_a_continuous_session():
     np.testing.assert_allclose(path["var"].iloc[4:], 4.0 * panel["rv"].iloc[4:], rtol=1e-15)
     flat = simulate(panel, np.array([0]), np.array([1.0]), rate)               # unit weight: the book's variance
     np.testing.assert_allclose(flat["var"].iloc[1:], with_gap(panel)["rv"].iloc[1:], rtol=1e-15)
+
+
+def test_a_move_across_a_missing_bar_inside_a_kept_hour_is_in_the_books_variance():
+    """One 5-minute bar missing inside a kept hour (11 of 12) and a 10% jump across it: ``ret`` carries the jump,
+    neither ``rv`` nor ``gap`` covers it, ``hole_var`` holds its square, and the book counts it once, in P&L and in
+    variance, at the weight held through the hour."""
+    bars = _fx_five_minute(1.0)
+    hole = pd.Timestamp("2025-04-16 10:30", tz=NY)
+    bars = bars.drop(hole)
+    bars.loc[bars.index > hole, ["open", "high", "low", "close"]] *= 1.10       # the next bar opens 10% higher
+    panel = hourly_panel(bars, FXPIG_INSTRUMENTS["EURUSD"])
+    hour = panel.loc[pd.Timestamp("2025-04-16 10:00", tz=NY)]
+    g = np.log(1.10)
+    assert hour["n_sub"] == 11 and hour["gap"] == 0.0 and hour["rv"] == 0.0
+    assert hour["ret"] == pytest.approx(g, rel=1e-12) and hour["hole_var"] == pytest.approx(g ** 2, rel=1e-12)
+    assert (panel["hole_var"] > 0).sum() == 1
+    k = panel.index.get_loc(pd.Timestamp("2025-04-16 10:00", tz=NY))
+    np.testing.assert_allclose(with_gap(panel)["rv"].iloc[1:], (panel["rv"] + panel["gap"] ** 2
+                                                                + panel["hole_var"]).iloc[1:], rtol=1e-15)
+    path = simulate(panel, np.array([k - 3, k - 1]), np.array([1.0, 2.0]), np.zeros(len(panel)))
+    assert path["pnl"].iloc[k] == pytest.approx(2.0 * g, rel=1e-12)
+    assert path["var"].iloc[k] == pytest.approx(4.0 * g ** 2, rel=1e-12)
 
 
 # -- FIXED_ANNUAL annualises on the schedule ----------------------------------------------------------------------
@@ -188,6 +235,36 @@ def test_a_bad_rv_spoils_only_what_reads_it(synthetic_panels):
     holds = (idx[:200] + pd.Timedelta(days=7) >= idx[200])
     assert np.isnan(out[:200][holds]).all() and np.isfinite(out[:200][~holds]).all()
     assert np.isfinite(out[200:400 - 169]).all()                             # the spans after it are whole again
+
+
+def test_a_bad_clock_value_fails_only_what_reads_it(synthetic_panels, synthetic_calendar):
+    """A missing New York hour in BTCUSDT's latest bar fails BTCUSDT alone, with ``PanelError``, in ``forecast`` and
+    ``target`` (the ridge's too); one after ``at`` is never read, so the rows at ``at`` are unchanged; one in the
+    training window skips the symbol at the refit."""
+    at = pd.Timestamp("2025-04-15 14:05", tz="UTC")
+    btc = synthetic_panels["BTCUSDT"]
+    latest = int(btc.index.searchsorted(at - H, side="right")) - 1
+
+    def with_hour(row: int, value: float) -> dict:
+        hours = btc["ny_hour"].to_numpy(dtype=np.float64).copy()
+        hours[row] = value
+        return {**synthetic_panels, "BTCUSDT": btc.assign(ny_hour=hours)}
+
+    engine = VolEngine(books_config()).fit(synthetic_panels, as_of=ANCHOR)
+    bad = with_hour(latest, np.nan)
+    f, d = engine.forecast(bad, at=at), engine.target(bad, {}, at=at)
+    assert set(f.frame["symbol"]) == {"EURUSD"} and isinstance(f.failed["BTCUSDT"], PanelError)
+    assert set(d.frame["symbol"]) == {"EURUSD"} and isinstance(d.failed["BTCUSDT"], PanelError)
+    ridge = VolEngine(ridge_config()).fit(synthetic_panels, as_of=ANCHOR, calendar=synthetic_calendar)
+    rf = ridge.forecast(bad, at=at, calendar=synthetic_calendar)
+    assert set(rf.frame["symbol"]) == {"EURUSD"} and isinstance(rf.failed["BTCUSDT"], PanelError)
+    later = with_hour(latest + 3, 99.0)
+    pd.testing.assert_frame_equal(engine.forecast(later, at=at).frame, engine.forecast(synthetic_panels, at=at).frame)
+    pd.testing.assert_frame_equal(engine.target(later, {}, at=at).frame,
+                                  engine.target(synthetic_panels, {}, at=at).frame)
+    inside = with_hour(int(btc.index.searchsorted(pd.Timestamp("2024-12-10", tz="UTC"))), np.nan)
+    state = VolEngine(books_config()).fit(inside, as_of=ANCHOR).state
+    assert "BTCUSDT" in state.skipped and "EURUSD" in state.fits
 
 
 # -- one ridge cutoff, fit-side preprocessing -----------------------------------------------------------------------
@@ -299,10 +376,26 @@ def test_sparse_finer_bars_do_not_make_complete_buckets():
     assert len(five_minute_bars(thirty.drop(thirty.index[[1, 2]]), "X")) == 11     # 8 of 10: dropped
 
 
+def test_a_declared_bar_size_catches_a_feed_that_kept_every_fifth_minute():
+    """Every fifth 1-minute bar passes as 5-minute bars when the size is inferred; declared as 1 minute, each bucket
+    holds 1 of its 5 minutes and none is kept. Stamps finer than the declared size raise."""
+    idx = pd.date_range("2025-04-15 12:00", periods=120, freq="min", tz="UTC")       # Tuesday 08:00-10:00 New York
+    full = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0}, index=idx)
+    fifth = full.iloc[::5]
+    one = pd.Timedelta(minutes=1)
+    assert len(five_minute_bars(fifth, "X")) == 24 and five_minute_bars(fifth, "X", one).empty
+    assert len(five_minute_bars(full, "X", one)) == 24
+    with pytest.raises(PanelError, match="finer than the declared"):
+        five_minute_bars(full, "X", pd.Timedelta(minutes=5))
+    assert len(hourly_panels({"EURUSD": fifth}, FXPIG_INSTRUMENTS)["EURUSD"]) == 2
+    with pytest.raises(PanelError, match="5/6"):
+        hourly_panels({"EURUSD": fifth}, FXPIG_INSTRUMENTS, bar_size={"EURUSD": one})
+
+
 # -- an unknown cost stays unknown in the weekly report -----------------------------------------------------------
 def test_a_week_that_traded_at_an_unknown_spread_has_no_net():
     idx = pd.date_range("2025-04-14 13:00", periods=24 * 15, freq="h", tz="UTC")
-    panel = pd.DataFrame({"ret": 0.0, "gap": 0.0, "rv": 1e-6, "close": 1.0}, index=idx)
+    panel = pd.DataFrame({"ret": 0.0, "gap": 0.0, "rv": 1e-6, "hole_var": 0.0, "close": 1.0}, index=idx)
     rate = np.full(len(idx), 1e-4)
     week_rows = np.arange(0, len(idx), 24 * 7)
     rate[week_rows[1] + 1] = np.nan                                            # week 2's fill has no spread
@@ -329,3 +422,26 @@ def test_a_cold_refit_recovers_alpha_like_walk_forward(synthetic_panels):
     np.testing.assert_array_equal(cold.pooled.alpha, st[A2].pooled.alpha)
     np.testing.assert_array_equal(cold.pooled.coef, st[A2].pooled.coef)
     np.testing.assert_array_equal(cold.own["BTCUSDT"].alpha, st[A2].own["BTCUSDT"].alpha)
+
+
+# -- a schema upgrade: an older previous snapshot is not held, an older latest one raises ---------------------------
+def _set_schema(snapshot: Path, version: str) -> None:
+    path = snapshot / "state.json"
+    header = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(header | {"schema_version": version}), encoding="utf-8")
+
+
+def test_a_previous_snapshot_of_an_older_schema_is_not_held(synthetic_panels, tmp_path):
+    config = VolConfig(symbols=("BTCUSDT",), book=BookConfig())
+    _engine(config, synthetic_panels, START.tz_convert("UTC"), ANCHOR).save(tmp_path)     # one save writes both
+    old, new = saved_states(tmp_path)
+    assert VolEngine.load(config, tmp_path).previous.anchor == START.tz_convert("UTC")
+    _set_schema(old, "1.3")
+    upgraded = VolEngine.load(config, tmp_path)
+    assert upgraded.state.anchor == ANCHOR and upgraded.previous is None
+    with pytest.raises(StateMismatchError):                     # the bar before the anchor needs the previous state
+        upgraded.forecast(synthetic_panels, at=ANCHOR + pd.Timedelta(minutes=5))
+    assert len(upgraded.forecast(synthetic_panels, at=ANCHOR + pd.Timedelta(hours=1, minutes=5)).frame)
+    _set_schema(new, "1.3")
+    with pytest.raises(StateVersionError, match="1.3"):
+        VolEngine.load(config, tmp_path)

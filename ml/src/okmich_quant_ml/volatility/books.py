@@ -8,9 +8,10 @@ target.
   model for V2, the pooled ridge's for V3); trade to the target only when |ln(target / held)| exceeds the band. A check
   whose next bar opens in the reopen hours (18:00, 19:00 New York) is skipped on indices and FX.
 
-The book's variance per bar at unit weight is rv + gap²: ``gap`` is the part of the bar's return that ``rv`` does not
-cover (the jump from the previous close to a reopen; 0 inside a continuous session), so every move a held position
-carries is counted once. That one variance trains the span models, measures σ*² and scores the weekly yardstick.
+The book's variance per bar at unit weight is rv + gap² + hole_var: ``gap`` is the move before the hour's realised
+variance starts (the jump from the previous close to a reopen; 0 inside a continuous session) and ``hole_var`` the
+squared moves across the 5-minute bars missing inside the hour, so every move a held position carries is counted once.
+That one variance trains the span models, measures σ*² and scores the weekly yardstick.
 
 The books read their own span models: trained on that variance at every hourly origin of the training window whose
 span has closed by the anchor. F1's span model is OLS on B1 with an in-sample smear; the pooled ridge's is the
@@ -129,12 +130,14 @@ def span_cadence(book: BookConfig) -> Cadence:
 
 # -- panel and spans ------------------------------------------------------------------------------------------------
 def with_gap(panel: pd.DataFrame) -> pd.DataFrame:
-    """The panel with ``rv`` replaced by the book's variance per bar at unit weight, rv + gap²: every move of the
-    return counted once (``gap`` is the part ``rv`` does not cover, 0 inside a continuous session; see
+    """The panel with ``rv`` replaced by the book's variance per bar at unit weight, rv + gap² + hole_var: every move
+    of the return counted once (``gap`` is the move before the hour's realised variance starts, 0 inside a continuous
+    session, and ``hole_var`` the squared moves across the 5-minute bars missing inside the hour; see
     ``hourly_panel``). A new frame; the panel is left as it is."""
     out = panel.copy(deep=False)
     out["rv"] = (panel["rv"].to_numpy(dtype=np.float64)
-                 + np.nan_to_num(panel["gap"].to_numpy(dtype=np.float64), nan=0.0) ** 2)
+                 + np.nan_to_num(panel["gap"].to_numpy(dtype=np.float64), nan=0.0) ** 2
+                 + panel["hole_var"].to_numpy(dtype=np.float64))
     return out
 
 
@@ -384,14 +387,15 @@ def cost_rate(panel: pd.DataFrame, instrument: Instrument, spread: float | None 
 
 
 def simulate(panel: pd.DataFrame, rows: np.ndarray, w: np.ndarray, rate: np.ndarray) -> pd.DataFrame:
-    """Per bar of ``panel`` (``hourly_panel``'s, with ``ret``, ``gap`` and ``rv``): the weight held after the bar's
-    fill, P&L, variance, cost and |Δw|; NaN before the first decision.
+    """Per bar of ``panel`` (``hourly_panel``'s, with ``ret``, ``gap``, ``rv`` and ``hole_var``): the weight held after
+    the bar's fill, P&L, variance, cost and |Δw|; NaN before the first decision.
 
     A weight set at a decision bar's close fills where the next bar's realised variance starts: in a continuous session
     at the decision bar's close, after a closure at the reopen. The exposure splits there: the weight held before the
-    fill earns the bar's ``gap`` (previous close to the fill) and the weight after it the rest of the return, so
-    P&L = w_before·gap + w_after·(ret - gap) and variance = w_before²·gap² + w_after²·rv, each move counted once. Cost =
-    |Δw| × ``rate`` of the fill bar; building the first position is free."""
+    fill earns the bar's ``gap`` (previous close to the fill) and the weight after it the rest of the return (the
+    5-minute returns and the moves across missing 5-minute bars), so P&L = w_before·gap + w_after·(ret - gap) and
+    variance = w_before²·gap² + w_after²·(rv + hole_var), each move counted once. Cost = |Δw| × ``rate`` of the fill
+    bar; building the first position is free."""
     n = len(panel)
     w_set = np.full(n, np.nan)
     w_set[rows] = w
@@ -406,7 +410,7 @@ def simulate(panel: pd.DataFrame, rows: np.ndarray, w: np.ndarray, rate: np.ndar
     moved[ex[keep]] = dw[keep]
     ret = panel["ret"].to_numpy(dtype=np.float64)
     gap = np.nan_to_num(panel["gap"].to_numpy(dtype=np.float64), nan=0.0)
-    rv = panel["rv"].to_numpy(dtype=np.float64)
+    rv = panel["rv"].to_numpy(dtype=np.float64) + panel["hole_var"].to_numpy(dtype=np.float64)
     return pd.DataFrame({"w": after, "pnl": before * gap + after * (ret - gap),
                          "var": before ** 2 * gap ** 2 + after ** 2 * rv, "cost": cost, "dw": moved}, index=panel.index)
 
