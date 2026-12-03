@@ -7,7 +7,6 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from .prophet import ProphetFeatureGenerationService
 from .posterior_inference.inferers import ArgmaxInferer
 from .posterior_inference.pipeline import PosteriorPipeline
 from .posterior_inference.protocols import PosteriorInferer, PosteriorTransformer
@@ -44,11 +43,11 @@ class InferenceModelWrapper:
         """
         model dict should be of the form
         {
-            'type': 'sklearn or prophet',
+            'type': 'sklearn',
             'model_path': '/file-path-to-model.pkl',
         }
 
-        For sklearn: model_path contains artifacts dict with 'model'
+        model_path holds a joblib artifacts dict with 'model'
 
         Parameters
         ----------
@@ -62,20 +61,12 @@ class InferenceModelWrapper:
             raise ValueError("model_dict must include 'model_path' for InferenceModelWrapper")
 
         self.transform_pipeline = joblib.load(model_dict["pipeline_path"]) if model_dict.get("pipeline_path") else None
-        if self.model_type == "prophet":
-            self.model = ProphetFeatureGenerationService(raw_model_path)
-        elif self.model_type == "sklearn":
-            artifacts = joblib.load(raw_model_path)
-            self.model = artifacts["model"]
-        else:
+        if self.model_type != "sklearn":
             raise ValueError(f"Unknown model type: {self.model_type}")
+        artifacts = joblib.load(raw_model_path)
+        self.model = artifacts["model"]
 
     def predict(self, data: Union[np.ndarray, pd.DataFrame]) -> Any:
-        # Prophet operates on DataFrames and returns features, not class probabilities.
-        # Handle it before the numpy conversion so it receives the original data intact.
-        if self.model_type == "prophet":
-            return self.model.get_features(data)
-
         _features = data if isinstance(data, np.ndarray) else data.values
 
         # Apply pipeline transformation if available

@@ -10,7 +10,6 @@ dependencies = [
     "numba==0.63.1",
     "pandas==2.3.0",
     "pomegranate @ git+https://github.com/okmich/pomegranate.git@feat/dtype-parameter-and-log-stability",
-    "prophet==1.2.1",
     "lightgbm==4.6.0",
     "scikit-learn==1.7.2",
     "seaborn>=0.13.0",

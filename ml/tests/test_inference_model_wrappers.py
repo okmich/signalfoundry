@@ -1,7 +1,6 @@
 """Tests for InferenceModelWrapper, HmmModelWrapper, and KerasModelWrapper."""
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import joblib
 import numpy as np
@@ -121,27 +120,6 @@ class TestInferenceModelWrapperSklearn:
         probs, labels = wrapper.predict(X_df)
 
         assert probs.shape == (6, 2)
-
-
-# ---------------------------------------------------------------------------
-# InferenceModelWrapper — prophet (mocked)
-# ---------------------------------------------------------------------------
-
-class TestInferenceModelWrapperProphet:
-    def test_predict_delegates_to_get_features(self, tmp_path):
-        fake_features = np.ones((5, 3))
-        mock_service = MagicMock()
-        mock_service.get_features.return_value = fake_features
-
-        with patch("okmich_quant_ml.inference_model_wrappers.ProphetFeatureGenerationService",
-                   return_value=mock_service):
-            model_path = str(tmp_path / "model.json")
-            Path(model_path).write_text("{}", encoding="utf-8")
-            wrapper = InferenceModelWrapper({"type": "prophet", "model_path": model_path})
-            result = wrapper.predict(np.ones((5, 2)))
-
-        mock_service.get_features.assert_called_once()
-        np.testing.assert_array_equal(result, fake_features)
 
 
 # ---------------------------------------------------------------------------
