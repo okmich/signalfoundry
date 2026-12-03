@@ -102,7 +102,7 @@ def _series_resolvers(df: pd.DataFrame) -> dict[str, Callable[[], Any]]:
 #: Required numeric knobs with no default in the signature. 20 bars is used uniformly so the choice is visible.
 NUMERIC_DEFAULTS: dict[str, Any] = {
     "period": 20, "window": 20, "lookback": 20, "window_size": 20, "n": 20, "span": 20,
-    "q": 2, "length": 20, "periods": 20, "num_periods": 20, "bars": 20, "d": 0.4,
+    "q": 2, "length": 20, "periods": 20, "num_periods": 20, "bars": 20,
 }
 
 #: Fixed per-feature overrides — measured necessities. The weekly tick-volume phase needs ~6 months of 5m bars;
