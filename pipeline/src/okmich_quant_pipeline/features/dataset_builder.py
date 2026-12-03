@@ -29,7 +29,6 @@ import numpy as np
 import pandas as pd
 
 from okmich_quant_features.candle import candle_features
-from okmich_quant_features.fractional_diff import fractional_differentiate_series
 from okmich_quant_features.microstructure import core_microstructure_features
 from okmich_quant_features.momentum import core_momentum_features
 from okmich_quant_features.path_structure import core_path_structure_features
@@ -52,8 +51,7 @@ class DatasetBuilder:
       2. Compute core feature suites (momentum, volatility, path_structure, microstructure)
       3. Compute candle + temporal features
       4. Compute Timothy Masters single-market features
-      5. Compute metastore-tuned special features (frac_diff, zigzag_density,
-         trend_persistence)
+      5. Compute metastore-tuned special features (zigzag_density, trend_persistence)
       6. Compute forward log-return label
       7. Drop warmup rows and lookahead tail
       8. Save to output_dir as parquet
@@ -268,17 +266,6 @@ class DatasetBuilder:
 
     def _add_metastore_features(self, df: pd.DataFrame, symbol: str) -> pd.DataFrame:
         close = df["close"]
-
-        # -- Fractional differentiation --
-        frac_params = self.metastore.get_property_value(
-            self.broker, self.timeframe, symbol, "frac_diff"
-        )
-        if frac_params:
-            d = frac_params["optimal_d"]
-            win = frac_params.get("opt_window_size", 100)
-            frac_series, _ = fractional_differentiate_series(close, d=d, window_size=win)
-            df["feat_frac_diff"] = frac_series
-            logger.debug(f"{symbol}: frac_diff d={d}, window={win}")
 
         # -- ZigZag density --
         zz_params = self.metastore.get_property_value(

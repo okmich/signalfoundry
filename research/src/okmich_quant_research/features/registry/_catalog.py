@@ -855,24 +855,6 @@ _CANDLE = [
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FRACTIONAL DIFFERENTIATION
-# ─────────────────────────────────────────────────────────────────────────────
-_FRACTIONAL_DIFF = [
-    _fe("get_weights", "fractional_diff", "information",
-        "Compute fractional-differencing weights for a given order d",
-        rr=L, ret=M, dr=N, hor=LG, ot="array",
-        notes="Low-level helper; useful for reproducibility of fractional differentiation studies."),
-    _fe("fractional_differentiate_series", "fractional_diff", "information",
-        "Apply fractional differentiation (order d) — preserves memory while inducing stationarity",
-        rr=M, ret=H, dr=N, hor=LG,
-        notes="Returns (result_array, window_size). Window size auto-determined by weight convergence threshold."),
-    _fe("get_optimal_fractional_differentiation_order", "fractional_diff", "information",
-        "Find minimum d that achieves ADF-stationarity while preserving maximum series memory",
-        rr=M, ret=H, dr=N, hor=LG,
-        notes="Returns (optimal_d, window_size, diff_series, adf_results). Scans d from min_d to max_d by step."),
-]
-
-# ─────────────────────────────────────────────────────────────────────────────
 # TEMPORAL / CALENDAR FEATURES
 # ─────────────────────────────────────────────────────────────────────────────
 # NOTE: temporal features are exposed as METHODS on the TemporalFeature class,
@@ -1049,7 +1031,6 @@ CATALOG: list[FeatureEntry] = (
     + _MOMENTUM
     + _TREND
     + _CANDLE
-    + _FRACTIONAL_DIFF
     + _TEMPORAL
     + _NORMALIZED_MA
     + _FILTERS
