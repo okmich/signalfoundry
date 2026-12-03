@@ -276,9 +276,11 @@ class DatasetBuilder:
         if frac_params:
             d = frac_params["optimal_d"]
             win = frac_params.get("opt_window_size", 100)
-            frac_series, _ = fractional_differentiate_series(close, d=d, window_size=win)
+            # d is only valid on the series it was estimated on; entries without the flag were fitted on raw close
+            source = np.log(close) if frac_params.get("log_prices", False) else close
+            frac_series, _ = fractional_differentiate_series(source, d=d, window_size=win)
             df["feat_frac_diff"] = frac_series
-            logger.debug(f"{symbol}: frac_diff d={d}, window={win}")
+            logger.debug(f"{symbol}: frac_diff d={d}, window={win}, log_prices={frac_params.get('log_prices', False)}")
 
         # -- ZigZag density --
         zz_params = self.metastore.get_property_value(

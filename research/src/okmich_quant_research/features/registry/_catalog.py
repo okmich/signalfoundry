@@ -865,11 +865,13 @@ _FRACTIONAL_DIFF = [
     _fe("fractional_differentiate_series", "fractional_diff", "information",
         "Apply fractional differentiation (order d) — preserves memory while inducing stationarity",
         rr=M, ret=H, dr=N, hor=LG,
-        notes="Returns (result_array, window_size). Window size auto-determined by weight convergence threshold."),
+        notes="AFML fixed-width window (FFD). Returns (result_array, window_size); with window_size=None the window "
+              "keeps every weight with |w_k| >= threshold (default 1e-5)."),
     _fe("get_optimal_fractional_differentiation_order", "fractional_diff", "information",
-        "Find minimum d that achieves ADF-stationarity while preserving maximum series memory",
+        "Find minimum d whose FFD passes the ADF test (AFML ch.5)",
         rr=M, ret=H, dr=N, hor=LG,
-        notes="Returns (optimal_d, window_size, diff_series, adf_results). Scans d from min_d to max_d by step."),
+        notes="Returns (optimal_d, window_size, diff_series, table); table per d: adfStat, pVal, lags, nObs, 95% conf, "
+              "corr, window_size, level_weight. ADF defaults follow AFML (maxlag=1, no autolag, p < 0.05)."),
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
