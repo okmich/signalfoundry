@@ -46,8 +46,6 @@ EVENT_STREAM_PARAMS = frozenset({"trends", "trends_s", "trends_b", "events", "dc
 
 #: Qualified names that are helpers/searches rather than features of a price path.
 NOT_A_FEATURE = frozenset({
-    "fractional_diff.get_weights",
-    "fractional_diff.get_optimal_fractional_differentiation_order",
     "tbm.compute_barrier_levels",
     "tbm.check_barrier_touch",
     "stats_optimal_search.optimal_autocorrelation_param_search",
@@ -155,10 +153,6 @@ def metastore_overrides(server: str, timeframe: int, symbol: str, metastore_file
     if tp:
         keep = ("window", "smooth", "zscore_norm")
         out["trend.trend_persistence_labeling"] = {k: v for k, v in tp.items() if k in keep}
-    fd = props.get("frac_diff") or {}
-    if "optimal_d" in fd:
-        out["fractional_diff.fractional_differentiate_series"] = {"d": float(fd["optimal_d"]),
-                                                                  "window_size": int(fd.get("opt_window_size", 100))}
     return out
 
 
