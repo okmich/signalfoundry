@@ -408,8 +408,7 @@ def test_an_interrupted_re_save_never_hides_the_anchor(synthetic_panels, tmp_pat
     loaded = VolEngine.load(config, tmp_path)
     assert loaded.state.anchor == ANCHOR and loaded.previous.anchor == START.tz_convert("UTC")
     engine.save(tmp_path)                                    # the next save clears both earlier versions
-    assert [p.name for p in tmp_path.iterdir() if not p.name.startswith(".")] == ["20250303T0500Z",
-                                                                                   "20250331T0400Z.2"]
+    assert {p.name for p in tmp_path.iterdir() if not p.name.startswith(".")} == {"20250303T0500Z", "20250331T0400Z.2"}
     np.testing.assert_array_equal(VolState.load(tmp_path / "20250331T0400Z.2").fits["EURUSD"].har[Horizon.H1].beta,
                                   engine.state.fits["EURUSD"].har[Horizon.H1].beta)
 
