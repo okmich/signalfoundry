@@ -710,7 +710,8 @@ case, a broker whose history still holds every defect. Dry run, nothing written.
   pre-P4 tests ran about 3x slower than earlier in the day.
 - **Not done: the live dry run** (`remediate --fetch --dry-run`) against the FXIFY terminal. It waits for the user.
   - It also checks, read-only, how the binding reads naive query datetimes on this UTC+2 host.
-  - SF `functions.mt5._to_server_naive` passes naive ones on the live path. Report only, don't fix.
+  - SF `functions.mt5` hands the caller's query datetimes to MT5 as given on the live path. `_to_server_naive`, which
+    made them naive, was removed in the 2026-12-05 rollback. Report only, don't fix.
 
 ## 16. Promotion to signalfoundry (2026-11-11)
 

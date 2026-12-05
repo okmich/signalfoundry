@@ -312,36 +312,6 @@ def test_the_history_window_is_reselected_on_every_lookup():
 
 
 # --------------------------------------------------------------------------------------
-# deal timestamps are broker server wall-clock, not UTC
-# --------------------------------------------------------------------------------------
-
-def test_server_epoch_is_stamped_with_the_broker_offset_rather_than_read_as_utc():
-    """``fromtimestamp(e, tz=utc)`` is wrong for every MT5 epoch and wrong SILENTLY — the result is a
-    perfectly valid datetime, just dated by the broker's offset (2-3h on most FX brokers)."""
-    from okmich_quant_mt5.functions import mt5 as fns
-
-    epoch = 1_700_000_000
-    with patch.object(fns, "_resolve_broker_tz", return_value=timezone(timedelta(hours=3))):
-        got = fns.server_epoch_to_utc(epoch, "EURUSD")
-
-    digits = datetime.fromtimestamp(epoch, tz=timezone.utc).replace(tzinfo=None)   # the raw server wall-clock
-    assert got == (digits - timedelta(hours=3)).replace(tzinfo=timezone.utc)
-    assert got.utcoffset() == timedelta(0)
-    assert got != datetime.fromtimestamp(epoch, tz=timezone.utc)                   # the old, wrong reading
-
-
-def test_resolution_dates_the_close_in_utc_from_server_time():
-    r = _make_resolver()
-    deal = dict(_deal(t=1_700_000_000)._asdict(), reason_name="take_profit")
-    with patch("okmich_quant_mt5.strategy.fetch_closed_deals", return_value=[deal]), \
-         patch("okmich_quant_mt5.strategy.server_epoch_to_utc") as conv:
-        conv.return_value = datetime(2026, 9, 1, 9, 0, tzinfo=timezone.utc)
-        trade = r.resolve_closed_trade("99", {"price_open": 1.2})
-    conv.assert_called_once_with(1_700_000_000, "EURUSD")
-    assert trade.closed_at == datetime(2026, 9, 1, 9, 0, tzinfo=timezone.utc)
-
-
-# --------------------------------------------------------------------------------------
 # a close that did not happen leaves no claim behind
 # --------------------------------------------------------------------------------------
 

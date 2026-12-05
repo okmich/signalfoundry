@@ -1,14 +1,13 @@
 import json
 import logging
 from abc import abstractmethod
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Union
 
 from . import number_of_minutes_in_timeframe, is_timeframe_match, timeframe_minutes_dict
 from .functions import (
     get_positions,
     fetch_closed_deals,
-    server_epoch_to_utc,
     close_position,
     fetch_recent_data,
     fetch_data_date_range,
@@ -179,9 +178,7 @@ class BaseMt5Strategy(BaseStrategy):
         volume = sum(float(d.get("volume") or 0.0) for d in deals)
         notional = sum(float(d.get("volume") or 0.0) * float(d.get("price") or 0.0) for d in deals)
         last = deals[-1]
-        # Server wall-clock, not UTC — see server_epoch_to_utc. Reading the epoch as UTC silently dates every
-        # close by the broker's offset and puts the trade record hours out of step with the bar record.
-        closed_at = server_epoch_to_utc(last["time"], self.strategy_config.symbol) if last.get("time") else None
+        closed_at = datetime.fromtimestamp(last["time"], tz=timezone.utc) if last.get("time") else None
         return ClosedTrade(
             key=key, symbol=self.strategy_config.symbol, magic=self.strategy_config.magic,
             reason=_MT5_CLOSE_REASONS.get(last.get("reason_name"), CloseReason.UNKNOWN),
